@@ -5,6 +5,8 @@
 Runs a red fullscreen probe window from an app listed in the extension's
 settings, records the monitor through Mutter's ScreenCast D-Bus API (the
 API the screen-sharing portal uses) and checks what a viewer would see.
+With the patches it also checks an XWayland window of a listed app and the
+extension's private prompt.
 
 Usage: check.py patched|stock
   patched: Mutter has the capture exclusion patches. The probe window and
@@ -14,6 +16,8 @@ Usage: check.py patched|stock
 """
 
 import json
+import os
+import select
 import subprocess
 import sys
 import time
@@ -27,6 +31,7 @@ from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
 
 UUID = "hide-from-capture@ninjaa-aa.github.io"
 PROBE_CLASS = "org.example.HfcProbe"
+X11_PROBE_CLASS = "hfc-x11-probe"
 CURSOR_MODE_EMBEDDED = 1
 HIDDEN = 1
 TIMEOUT_S = 30
@@ -68,6 +73,62 @@ def probe_state():
                 w.get_compositor_private()?.visible)
             .map(w => [w.get_capture_exclusion?.() ?? null, w.is_skip_taskbar()])[0]
             ?? null""")
+
+
+def x11_probe_state():
+    """Returns [capture exclusion, skip taskbar] of the X11 probe window once
+    it is shown, or None before that."""
+    return shell_eval(f"""
+        global.display.list_all_windows()
+            .filter(w => w.get_wm_class() === '{X11_PROBE_CLASS}' &&
+                w.get_compositor_private()?.visible)
+            .map(w => [w.get_capture_exclusion(), w.is_skip_taskbar(),
+                w.get_client_type() === 1 /* Meta.WindowClientType.X11 */])[0]
+            ?? null""")
+
+
+PROMPT_OPEN = """Main.layoutManager.uiGroup.get_children()
+    .some(c => c.get_capture_exclusion?.() === 1 && c.visible)"""
+
+# Whether the actor under the middle of the prompt belongs to the prompt.
+PROMPT_UNDER_POINTER = """(() => {
+    const box = Main.layoutManager.uiGroup.get_children()
+        .find(c => c.get_capture_exclusion?.() === 1);
+    const [x, y] = box.get_transformed_position();
+    const [w, h] = box.get_transformed_size();
+    let actor = global.stage.get_actor_at_pos(2 /* Clutter.PickMode.REACTIVE */, x + w / 2, y + h / 2);
+    for (; actor; actor = actor.get_parent())
+        if (actor === box) return true;
+    return false;
+})()"""
+
+
+def press_keys(keysyms):
+    shell_eval(f"""
+        global._hfcKeyboard ??= global.stage.context.get_backend().get_default_seat()
+            .create_virtual_device(1 /* Clutter.InputDeviceType.KEYBOARD_DEVICE */);
+        for (const keysym of {json.dumps(keysyms)}) {{
+            global._hfcKeyboard.notify_keyval(GLib.get_monotonic_time(), keysym, 1);
+            global._hfcKeyboard.notify_keyval(GLib.get_monotonic_time(), keysym, 0);
+        }}""")
+    time.sleep(0.3)
+
+
+KEY_RETURN = 0xFF0D
+KEY_ESCAPE = 0xFF1B
+
+
+def read_reply(process):
+    ready, _, _ = select.select([process.stdout], [], [], TIMEOUT_S)
+    if not ready:
+        raise TimeoutError("no reply from the X11 probe")
+    return json.loads(process.stdout.readline())
+
+
+def focus_state():
+    """The focused window and whether it looks focused."""
+    return shell_eval("""[global.display.focus_window?.get_id() ?? null,
+        global.display.focus_window?.appears_focused ?? null]""")
 
 
 def move_pointer(x, y):
@@ -197,6 +258,63 @@ def check(name, condition, detail=""):
 check.failed = False
 
 
+def xwayland_and_prompt(connector, baseline, panel_height):
+    """An XWayland window of a listed app is hidden too, and the private
+    prompt takes typed text without showing in the cast or moving focus."""
+    env = {**os.environ, **{name: shell_eval(f"GLib.getenv('{name}')")
+                            for name in ("DISPLAY", "XAUTHORITY")}}
+    probe = subprocess.Popen([sys.executable, str(Path(__file__).with_name("probe-x11.py"))],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+    try:
+        read_reply(probe)
+        state = wait_for("the X11 probe window", x11_probe_state)
+        time.sleep(0.5)
+        frame = capture(connector)
+        check("the XWayland window is an X11 client", state[2] is True, str(state))
+        check("the XWayland window is capture excluded", state[0] == HIDDEN, str(state))
+        check("the XWayland window is hidden from window lists", state[1] is True, str(state))
+        differing = differing_fraction(frame, baseline, panel_height)
+        check("the cast shows what is behind the XWayland window", differing < 0.005,
+              f"{differing:.3f} of pixels differ")
+
+        focus = focus_state()
+        probe.stdin.write("prompt\n")
+        probe.stdin.flush()
+        wait_for("the private prompt", lambda: shell_eval(PROMPT_OPEN))
+        time.sleep(0.5)
+        frame = capture(connector)
+        differing = differing_fraction(frame, baseline, panel_height)
+        check("the private prompt is left out of the cast", differing < 0.005,
+              f"{differing:.3f} of pixels differ")
+        check("the pointer passes over the prompt", not shell_eval(PROMPT_UNDER_POINTER))
+        press_keys([ord(c) for c in "hello prompt"] + [KEY_RETURN])
+        reply = read_reply(probe)
+        check("the prompt returns what was typed",
+              reply == {"answered": True, "text": "hello prompt"}, str(reply))
+        check("typing moved no window focus", focus_state() == focus, f"{focus} -> {focus_state()}")
+        check("the prompt closes", not shell_eval(PROMPT_OPEN))
+
+        probe.stdin.write("prompt\n")
+        probe.stdin.flush()
+        wait_for("the private prompt", lambda: shell_eval(PROMPT_OPEN))
+        press_keys([ord("x"), KEY_ESCAPE])
+        reply = read_reply(probe)
+        check("Esc cancels the prompt", reply == {"answered": False, "text": ""}, str(reply))
+
+        try:
+            call("org.gnome.Shell", "/io/github/ninjaa_aa/HideFromCapture",
+                 "io.github.ninjaa_aa.HideFromCapture1", "Prompt",
+                 GLib.Variant("(ss)", ("x", "y")), "(bs)")
+            refused = False
+        except GLib.Error as e:
+            refused = "AccessDenied" in e.message
+        check("a process without a hidden window may not open the prompt", refused)
+        check("no prompt is left open", not shell_eval(PROMPT_OPEN))
+    finally:
+        probe.terminate()
+        probe.wait()
+
+
 def main(mode):
     Gst.init(None)
     connector = monitor_connector()
@@ -228,6 +346,8 @@ def main(mode):
               differing < 0.005, f"{differing:.3f} of pixels differ")
         check("the pointer over the window is left out of the cast",
               not pointer_shown(connector, size))
+
+        xwayland_and_prompt(connector, baseline, panel_height)
 
         shell_eval(f"Main.extensionManager.disableExtension('{UUID}')")
         state = wait_for("the extension to restore the window",

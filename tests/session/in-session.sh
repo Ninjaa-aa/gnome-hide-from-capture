@@ -9,6 +9,7 @@ set -euo pipefail
 
 readonly UUID="hide-from-capture@ninjaa-aa.github.io"
 readonly PROBE_APP="org.example.HfcProbe"
+readonly X11_PROBE_CLASS="hfc-x11-probe"
 readonly EXT_DIR="${HOME}/.local/share/gnome-shell/extensions/${UUID}"
 
 shell_eval() {
@@ -54,11 +55,11 @@ in_dbus() {
     # Notification banners would differ between the compared frames.
     gsettings set org.gnome.desktop.notifications show-banners false
     GSETTINGS_SCHEMA_DIR="${EXT_DIR}/schemas" \
-        gsettings set org.gnome.shell.extensions.hide-from-capture hidden-apps "['${PROBE_APP}']"
+        gsettings set org.gnome.shell.extensions.hide-from-capture hidden-apps "['${PROBE_APP}', '${X11_PROBE_CLASS}']"
 
     pipewire > /dev/null 2>&1 &
     wireplumber > /dev/null 2>&1 &
-    gnome-shell --headless --unsafe-mode --no-x11 --virtual-monitor 1280x800 \
+    gnome-shell --headless --unsafe-mode --virtual-monitor 1280x800 \
         > "${XDG_RUNTIME_DIR}/shell.log" 2>&1 &
 
     gdbus wait --session --timeout 60 org.gnome.Shell || fail "GNOME Shell did not start"
