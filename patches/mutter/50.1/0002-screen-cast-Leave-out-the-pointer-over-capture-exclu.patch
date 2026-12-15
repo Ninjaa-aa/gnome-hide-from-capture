@@ -1,0 +1,617 @@
+From 239b079447732a9eb8f5119e0d6e9d66836e993d Mon Sep 17 00:00:00 2001
+From: Ninjaa-aa <hammadzahid254@gmail.com>
+Date: Tue, 15 Dec 2026 11:41:08 +0500
+Subject: [PATCH 2/2] screen-cast: Leave out the pointer over capture excluded
+ windows
+
+A capture excluded window is left out of screen casts, but the pointer
+moving over it still shows where the window is and what is being done
+in it. Leave the pointer out of screen captures while it is over the
+topmost window at its position and that window is capture excluded.
+
+This covers both ways a screen cast carries the pointer: embedded casts
+paint without the pointer, and metadata casts unset the cursor metadata.
+Monitor, area and virtual streams that are screen captures do this;
+streams with is-screen-capture set to false keep the pointer.
+
+The hardware cursor inhibition is not changed, so embedded casts keep
+receiving a frame for each pointer motion, and the pointer disappears
+from the cast as soon as it moves over the excluded window.
+---
+ .../meta-screen-cast-area-stream-src.c        |   5 +-
+ .../meta-screen-cast-monitor-stream-src.c     |   5 +-
+ src/backends/meta-screen-cast-stream.c        |  44 +++++-
+ src/backends/meta-screen-cast-stream.h        |   2 +
+ .../meta-screen-cast-virtual-stream-src.c     |   4 +-
+ src/compositor/compositor-private.h           |   4 +
+ src/compositor/compositor.c                   |  39 ++++++
+ src/tests/cursor-tests-screen-cast-client.c   |   5 +-
+ src/tests/cursor-tests.c                      | 126 ++++++++++++++----
+ ...rsor_screen-cast-excluded-window_0.ref.png | Bin 0 -> 9445 bytes
+ ...rsor_screen-cast-excluded-window_1.ref.png | Bin 0 -> 8148 bytes
+ .../wayland-screen-capture-visibility-tests.c |  87 ++++++++++++
+ 12 files changed, 288 insertions(+), 33 deletions(-)
+ create mode 100644 src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_0.ref.png
+ create mode 100644 src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_1.ref.png
+
+diff --git a/src/backends/meta-screen-cast-area-stream-src.c b/src/backends/meta-screen-cast-area-stream-src.c
+index 45c3066..5d5a357 100644
+--- a/src/backends/meta-screen-cast-area-stream-src.c
++++ b/src/backends/meta-screen-cast-area-stream-src.c
+@@ -560,12 +560,15 @@ meta_screen_cast_area_stream_queue_follow_up (MetaScreenCastStreamSrc  *src,
+ static gboolean
+ should_cursor_metadata_be_set (MetaScreenCastAreaStreamSrc *area_src)
+ {
++  MetaScreenCastStreamSrc *src = META_SCREEN_CAST_STREAM_SRC (area_src);
++  MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   MetaBackend *backend = get_backend (area_src);
+   MetaCursorTracker *cursor_tracker =
+     meta_backend_get_cursor_tracker (backend);
+ 
+   return (meta_cursor_tracker_get_pointer_visible (cursor_tracker) &&
+-          is_cursor_in_stream (area_src));
++          is_cursor_in_stream (area_src) &&
++          !meta_screen_cast_stream_is_cursor_over_excluded_window (stream));
+ }
+ 
+ static void
+diff --git a/src/backends/meta-screen-cast-monitor-stream-src.c b/src/backends/meta-screen-cast-monitor-stream-src.c
+index 6eca692..51744cd 100644
+--- a/src/backends/meta-screen-cast-monitor-stream-src.c
++++ b/src/backends/meta-screen-cast-monitor-stream-src.c
+@@ -909,12 +909,15 @@ meta_screen_cast_monitor_stream_queue_follow_up (MetaScreenCastStreamSrc  *src,
+ static gboolean
+ should_cursor_metadata_be_set (MetaScreenCastMonitorStreamSrc *monitor_src)
+ {
++  MetaScreenCastStreamSrc *src = META_SCREEN_CAST_STREAM_SRC (monitor_src);
++  MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   MetaBackend *backend = get_backend (monitor_src);
+   MetaCursorTracker *cursor_tracker =
+     meta_backend_get_cursor_tracker (backend);
+ 
+   return (meta_cursor_tracker_get_pointer_visible (cursor_tracker) &&
+-          is_cursor_in_stream (monitor_src));
++          is_cursor_in_stream (monitor_src) &&
++          !meta_screen_cast_stream_is_cursor_over_excluded_window (stream));
+ }
+ 
+ static float
+diff --git a/src/backends/meta-screen-cast-stream.c b/src/backends/meta-screen-cast-stream.c
+index b613e3f..49564fb 100644
+--- a/src/backends/meta-screen-cast-stream.c
++++ b/src/backends/meta-screen-cast-stream.c
+@@ -22,8 +22,11 @@
+ 
+ #include "backends/meta-screen-cast-stream.h"
+ 
++#include "backends/meta-cursor-tracker-private.h"
+ #include "backends/meta-remote-desktop-session.h"
+ #include "backends/meta-screen-cast-session.h"
++#include "compositor/compositor-private.h"
++#include "meta/meta-context.h"
+ 
+ #include "meta-private-enum-types.h"
+ 
+@@ -248,7 +251,10 @@ meta_screen_cast_stream_get_paint_flags (MetaScreenCastStream *stream)
+       paint_flags = CLUTTER_PAINT_FLAG_NO_CURSORS;
+       break;
+     case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-      paint_flags = CLUTTER_PAINT_FLAG_FORCE_CURSORS;
++      if (meta_screen_cast_stream_is_cursor_over_excluded_window (stream))
++        paint_flags = CLUTTER_PAINT_FLAG_NO_CURSORS;
++      else
++        paint_flags = CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+       break;
+     default:
+       paint_flags = CLUTTER_PAINT_FLAG_NONE;
+@@ -277,6 +283,42 @@ meta_screen_cast_stream_is_screen_capture (MetaScreenCastStream *stream)
+             META_SCREEN_CAST_FLAG_IS_SCREEN_CAPTURE);
+ }
+ 
++/**
++ * meta_screen_cast_stream_is_cursor_over_excluded_window:
++ * @stream: a #MetaScreenCastStream
++ *
++ * Whether the pointer is over a window that is excluded from @stream. A
++ * screen capture leaves the pointer out there, as it would otherwise show
++ * where the excluded window is.
++ *
++ * Returns: %TRUE if @stream should leave out the pointer
++ */
++gboolean
++meta_screen_cast_stream_is_cursor_over_excluded_window (MetaScreenCastStream *stream)
++{
++  MetaScreenCastSession *session;
++  MetaBackend *backend;
++  MetaDisplay *display;
++  MetaCursorTracker *cursor_tracker;
++  graphene_point_t cursor_position;
++
++  if (!meta_screen_cast_stream_is_screen_capture (stream))
++    return FALSE;
++
++  session = meta_screen_cast_stream_get_session (stream);
++  backend =
++    meta_screen_cast_get_backend (meta_screen_cast_session_get_screen_cast (session));
++  display = meta_context_get_display (meta_backend_get_context (backend));
++  if (!display)
++    return FALSE;
++
++  cursor_tracker = meta_backend_get_cursor_tracker (backend);
++  meta_cursor_tracker_get_pointer (cursor_tracker, &cursor_position, NULL);
++
++  return meta_compositor_is_point_in_capture_excluded_window (meta_display_get_compositor (display),
++                                                              &cursor_position);
++}
++
+ const char *
+ meta_screen_cast_stream_get_mapping_id (MetaScreenCastStream *stream)
+ {
+diff --git a/src/backends/meta-screen-cast-stream.h b/src/backends/meta-screen-cast-stream.h
+index 69b2035..5a1e25e 100644
+--- a/src/backends/meta-screen-cast-stream.h
++++ b/src/backends/meta-screen-cast-stream.h
+@@ -72,6 +72,8 @@ ClutterPaintFlag meta_screen_cast_stream_get_paint_flags (MetaScreenCastStream *
+ 
+ gboolean meta_screen_cast_stream_is_screen_capture (MetaScreenCastStream *stream);
+ 
++gboolean meta_screen_cast_stream_is_cursor_over_excluded_window (MetaScreenCastStream *stream);
++
+ const char * meta_screen_cast_stream_get_mapping_id (MetaScreenCastStream *stream);
+ 
+ gboolean meta_screen_cast_stream_is_configured (MetaScreenCastStream *stream);
+diff --git a/src/backends/meta-screen-cast-virtual-stream-src.c b/src/backends/meta-screen-cast-virtual-stream-src.c
+index a068a1a..6ec068e 100644
+--- a/src/backends/meta-screen-cast-virtual-stream-src.c
++++ b/src/backends/meta-screen-cast-virtual-stream-src.c
+@@ -552,12 +552,14 @@ static gboolean
+ should_cursor_metadata_be_set (MetaScreenCastVirtualStreamSrc *virtual_src)
+ {
+   MetaScreenCastStreamSrc *src = META_SCREEN_CAST_STREAM_SRC (virtual_src);
++  MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   MetaBackend *backend = backend_from_src (src);
+   MetaCursorTracker *cursor_tracker =
+     meta_backend_get_cursor_tracker (backend);
+ 
+   return (meta_cursor_tracker_get_pointer_visible (cursor_tracker) &&
+-          is_cursor_in_stream (virtual_src));
++          is_cursor_in_stream (virtual_src) &&
++          !meta_screen_cast_stream_is_cursor_over_excluded_window (stream));
+ }
+ 
+ static void
+diff --git a/src/compositor/compositor-private.h b/src/compositor/compositor-private.h
+index 4481017..ccb7e4a 100644
+--- a/src/compositor/compositor-private.h
++++ b/src/compositor/compositor-private.h
+@@ -203,3 +203,7 @@ meta_translate_to_high_res_xserver_time (int64_t time_us)
+ gboolean meta_compositor_query_pointer_a11y (MetaCompositor    *compositor,
+                                              GVariant         **data_out,
+                                              graphene_point_t  *rel_coords);
++
++META_EXPORT_TEST
++gboolean meta_compositor_is_point_in_capture_excluded_window (MetaCompositor         *compositor,
++                                                              const graphene_point_t *point);
+diff --git a/src/compositor/compositor.c b/src/compositor/compositor.c
+index 09fa036..b6a6dc6 100644
+--- a/src/compositor/compositor.c
++++ b/src/compositor/compositor.c
+@@ -641,6 +641,45 @@ sync_actor_stacking (MetaCompositor *compositor)
+   g_list_free (backgrounds);
+ }
+ 
++/**
++ * meta_compositor_is_point_in_capture_excluded_window:
++ * @compositor: a #MetaCompositor
++ * @point: a point in stage coordinates
++ *
++ * Checks whether the topmost visible window at @point is excluded from
++ * screen captures. Screen casts use this to leave out the pointer while it
++ * is over such a window.
++ *
++ * Returns: %TRUE if the topmost window at @point is capture excluded
++ */
++gboolean
++meta_compositor_is_point_in_capture_excluded_window (MetaCompositor         *compositor,
++                                                     const graphene_point_t *point)
++{
++  MetaCompositorPrivate *priv =
++    meta_compositor_get_instance_private (compositor);
++  GList *l;
++
++  for (l = g_list_last (priv->windows); l; l = l->prev)
++    {
++      MetaWindowActor *window_actor = l->data;
++      MetaWindow *window = meta_window_actor_get_meta_window (window_actor);
++      MtkRectangle frame_rect;
++
++      if (!window->visible_to_compositor)
++        continue;
++
++      meta_window_get_frame_rect (window, &frame_rect);
++      if (!mtk_rectangle_contains_pointf (&frame_rect, point->x, point->y))
++        continue;
++
++      return clutter_actor_get_capture_exclusion (CLUTTER_ACTOR (window_actor)) !=
++             CLUTTER_CAPTURE_EXCLUSION_NONE;
++    }
++
++  return FALSE;
++}
++
+ /*
+  * Find the top most window that is visible on the screen. The intention of
+  * this is to avoid offscreen windows that isn't actually part of the visible
+diff --git a/src/tests/cursor-tests-screen-cast-client.c b/src/tests/cursor-tests-screen-cast-client.c
+index d597e54..11e64bb 100644
+--- a/src/tests/cursor-tests-screen-cast-client.c
++++ b/src/tests/cursor-tests-screen-cast-client.c
+@@ -98,8 +98,9 @@ screen_cast_adaptor_capture (gpointer adaptor_data)
+       g_assert_false (spa_meta_cursor_is_valid (spa_cursor));
+       break;
+     case CURSOR_MODE_METADATA:
+-      g_assert_true (spa_meta_cursor_is_valid (spa_cursor));
+-      draw_cursor (cr, spa_cursor);
++      /* A missing pointer shows in the comparison with the reference. */
++      if (spa_meta_cursor_is_valid (spa_cursor))
++        draw_cursor (cr, spa_cursor);
+       break;
+     }
+ 
+diff --git a/src/tests/cursor-tests.c b/src/tests/cursor-tests.c
+index 5e2fb2e..db10586 100644
+--- a/src/tests/cursor-tests.c
++++ b/src/tests/cursor-tests.c
+@@ -284,14 +284,13 @@ reftest_flags_to_string (MetaReftestFlag flags)
+ static void
+ verify_screen_cast_content (const char               *ref_test_name,
+                             int                       test_seq_no,
+-                            MetaScreenCastCursorMode  cursor_mode)
++                            MetaScreenCastCursorMode  cursor_mode,
++                            MetaReftestFlag           reftest_flags)
+ {
+   g_autoptr (GSubprocess) subprocess = NULL;
+   g_autofree char *test_seq_no_string = NULL;
+-  MetaReftestFlag reftest_flags;
+ 
+   test_seq_no_string = g_strdup_printf ("%d", test_seq_no);
+-  reftest_flags = META_REFTEST_FLAG_NONE;
+   subprocess =
+     meta_launch_test_executable (G_SUBPROCESS_FLAGS_NONE,
+                                  "mutter-cursor-tests-screen-cast-client",
+@@ -320,24 +319,18 @@ wait_for_no_windows (void)
+     }
+ }
+ 
+-static void
+-test_client_cursor (ClutterStageView    *view,
+-                    const char          *scale_method,
+-                    ClutterCursorType    cursor,
+-                    MtkMonitorTransform  transform,
+-                    const char          *ref_test_name,
+-                    int                  ref_test_seq,
+-                    MetaReftestFlag      ref_test_flags)
++static MetaWaylandTestClient *
++start_cursor_test_client (const char           *scale_method,
++                          ClutterCursorType     cursor,
++                          MtkMonitorTransform   transform,
++                          MetaWindow          **out_window)
+ {
+   const char *cursor_name;
+   const char *transform_name;
+   MetaWaylandTestClient *test_client;
+   MetaWindow *window;
+-  MetaWindowActor *window_actor;
+   ClutterCursor *current_cursor;
+ 
+-  g_debug ("Testing cursor with client using %s", scale_method);
+-
+   current_cursor = meta_get_current_cursor (test_context);
+ 
+   cursor_name = meta_cursor_get_name (cursor);
+@@ -355,10 +348,46 @@ test_client_cursor (ClutterStageView    *view,
+                                         "cursor-tests-surface");
+   g_assert_nonnull (window);
+   meta_wait_for_window_shown (window);
+-  window_actor = meta_window_actor_from_window (window);
+-  g_assert_nonnull (window_actor);
+   meta_wait_for_cursor_change (test_context, current_cursor);
+ 
++  *out_window = window;
++  return test_client;
++}
++
++static void
++finish_cursor_test_client (MetaWaylandTestClient *test_client,
++                           MetaWindow            *window)
++{
++  MetaWindowActor *window_actor = meta_window_actor_from_window (window);
++
++  g_assert_nonnull (window_actor);
++
++  meta_wayland_test_driver_emit_sync_event (test_driver, 0);
++
++  g_object_add_weak_pointer (G_OBJECT (window_actor),
++                             (gpointer *) &window_actor);
++  meta_wayland_test_client_finish (test_client);
++  while (window_actor)
++    g_main_context_iteration (NULL, TRUE);
++}
++
++static void
++test_client_cursor (ClutterStageView    *view,
++                    const char          *scale_method,
++                    ClutterCursorType    cursor,
++                    MtkMonitorTransform  transform,
++                    const char          *ref_test_name,
++                    int                  ref_test_seq,
++                    MetaReftestFlag      ref_test_flags)
++{
++  MetaWaylandTestClient *test_client;
++  MetaWindow *window;
++
++  g_debug ("Testing cursor with client using %s", scale_method);
++
++  test_client = start_cursor_test_client (scale_method, cursor, transform,
++                                          &window);
++
+   meta_ref_test_verify_view (view,
+                              ref_test_name,
+                              ref_test_seq,
+@@ -366,18 +395,14 @@ test_client_cursor (ClutterStageView    *view,
+ 
+   verify_screen_cast_content (ref_test_name,
+                               ref_test_seq,
+-                              META_SCREEN_CAST_CURSOR_MODE_EMBEDDED);
++                              META_SCREEN_CAST_CURSOR_MODE_EMBEDDED,
++                              META_REFTEST_FLAG_NONE);
+   verify_screen_cast_content (ref_test_name,
+                               ref_test_seq,
+-                              META_SCREEN_CAST_CURSOR_MODE_METADATA);
+-
+-  meta_wayland_test_driver_emit_sync_event (test_driver, 0);
++                              META_SCREEN_CAST_CURSOR_MODE_METADATA,
++                              META_REFTEST_FLAG_NONE);
+ 
+-  g_object_add_weak_pointer (G_OBJECT (window_actor),
+-                             (gpointer *) &window_actor);
+-  meta_wayland_test_client_finish (test_client);
+-  while (window_actor)
+-    g_main_context_iteration (NULL, TRUE);
++  finish_cursor_test_client (test_client, window);
+ }
+ 
+ static void
+@@ -452,9 +477,11 @@ meta_test_native_cursor_scaling (void)
+                                  0,
+                                  meta_ref_test_determine_ref_test_flag ());
+       verify_screen_cast_content (ref_test_name, 0,
+-                                  META_SCREEN_CAST_CURSOR_MODE_EMBEDDED);
++                                  META_SCREEN_CAST_CURSOR_MODE_EMBEDDED,
++                                  META_REFTEST_FLAG_NONE);
+       verify_screen_cast_content (ref_test_name, 0,
+-                                  META_SCREEN_CAST_CURSOR_MODE_METADATA);
++                                  META_SCREEN_CAST_CURSOR_MODE_METADATA,
++                                  META_REFTEST_FLAG_NONE);
+ 
+       clutter_actor_set_cursor_type (stage, CLUTTER_CURSOR_DEFAULT);
+ 
+@@ -651,6 +678,49 @@ meta_test_native_cursor_transform (void)
+   clutter_actor_destroy (overlay_actor);
+ }
+ 
++static void
++meta_test_native_cursor_screen_cast_excluded_window (void)
++{
++  MetaBackend *backend = meta_context_get_backend (test_context);
++  ClutterSeat *seat = meta_backend_get_default_seat (backend);
++  g_autoptr (ClutterVirtualInputDevice) virtual_pointer = NULL;
++  const char *ref_test_name = g_test_get_path ();
++  MetaWaylandTestClient *test_client;
++  MetaWindow *window;
++  ClutterStageView *view;
++
++  virtual_pointer = clutter_seat_create_virtual_device (seat,
++                                                        CLUTTER_POINTER_DEVICE);
++  wait_for_no_windows ();
++  view = setup_test_case (1920, 1080, 1.0,
++                          META_LOGICAL_MONITOR_LAYOUT_MODE_LOGICAL,
++                          virtual_pointer);
++
++  /* The fullscreen test client window is under the pointer. */
++  test_client = start_cursor_test_client (CURSOR_SCALE_METHOD_BUFFER_SCALE,
++                                          CLUTTER_CURSOR_MOVE,
++                                          MTK_MONITOR_TRANSFORM_NORMAL,
++                                          &window);
++  meta_window_set_capture_exclusion (window, CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  meta_wait_for_paint (test_context);
++
++  /* The pointer stays on the output, but screen casts leave it out while it
++   * is over the excluded window, whichever way they carry the pointer.
++   */
++  meta_ref_test_verify_view (view,
++                             ref_test_name,
++                             0,
++                             meta_ref_test_determine_ref_test_flag ());
++  verify_screen_cast_content (ref_test_name, 1,
++                              META_SCREEN_CAST_CURSOR_MODE_EMBEDDED,
++                              meta_ref_test_determine_ref_test_flag ());
++  verify_screen_cast_content (ref_test_name, 1,
++                              META_SCREEN_CAST_CURSOR_MODE_METADATA,
++                              META_REFTEST_FLAG_NONE);
++
++  finish_cursor_test_client (test_client, window);
++}
++
+ static void
+ init_tests (void)
+ {
+@@ -660,6 +730,8 @@ init_tests (void)
+                    meta_test_native_cursor_cropping);
+   g_test_add_func ("/backends/native/cursor/transform",
+                    meta_test_native_cursor_transform);
++  g_test_add_func ("/backends/native/cursor/screen-cast-excluded-window",
++                   meta_test_native_cursor_screen_cast_excluded_window);
+ }
+ 
+ static void
+diff --git a/src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_0.ref.png b/src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_0.ref.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..907c6a8bc2a1dfe5184e537f87c6ab246f22fcfc
+GIT binary patch
+literal 9445
+zcmeHN`%hC>96vk;KEM)VW)&1n3@*_CLk4XsF9)fLtIn|A;)9A|*2O_7iOREWR)K6v
+zF)>k@U|p82%M5l}5t)6Nt~OmpyT(XYwba6(h%Hb`VYLr-PTBr~{je-M_x|ub_uSL(
+z`QGpMd%ow>&%K`?WY7~=ZCnKaNZh-p<PZSyLI7eZE23c!=MHln6mciY=p|qYoi~-z
+z%K)T-y(Puv4LvTKt+w2^QRAqXU#%l2J<s_neKVlfN0pEE-*+(1Pvx_WIdR#siJ?o+
+z7?uL^*^ke?Z~lq>#YCg=<j`S*z?iO9G+MI6W3g}&0K&CIMj+AxLE6e+Bdx8mry_D~
+zbWTLBjM|8#@H|LFvS_z34#~7FMKMTTO1c?^<enAy=h$@s;Ish%FBx1eU`fQK5^ob|
+zYs6b5h6gAQFg(EU0ObLO2N)i}G{Eox!vj<f{@d_?rEozWKvSrph~-w-<m9RB?j4z#
+znHd>tv~|{wXdoo@BI01?UGbQ~U~o7bUZ+XVQ#5)f`cGS~T)C11*@g$#(2(`r7N<xg
+zVhcjPN1}MS^-~UqLvHUX46{UWKzP9#h1ATSY*h)C!cU|Jq)%R1*n<3C28l%K>gs|z
+zT|1+JrlSn<6T*SO(wklC+r=?JBiRax3e6G4tpd|0kfNC7B!sua4l2jz_j{cKT>A}n
+zFtlhVn9TMnN`8L+L$BfTHi;lS*osCo(;>a_QlOv)f<t-si(?Oz%FwJs>mSf&!HfR>
+zex)+Mdw*_T-VmDW;f~4$$cDU(sju}umUB$$mkk8F_00Isug#r}Le;sMk>FU%dcDzT
+zoSOQc3ZI;!U$q8+2KUfVve!JZow)tWNx6T3PNx&H%3~}Rg-WG1SKqi!5QI7~O?yaz
+zx>FDzQ%SpJTAZ;<7*fG2Yoka7-MLNDa`)c7b-hWD)~RqICs@Q{aiyxIv8k!)e%)B+
+z20f3<oq2kT5Ck4UJ*oT9n8N+iC!tVC-<2wp$xJdhJugMi>$y7K*4E}p^fogIBDIj;
+zQdc)iIKPFSuzwKI%w#fib92{_NNh!e2YS!`<C)Xh-3i(s{&Ej%UP0s5pkqjK_}H=5
+z`AIVjeK;Im&u-!Qrk<7sS3>6&S1cz_$BC*c$K%dq7>p5{t(PIC(P*U2yU2Rah_cx^
+z-NS~a*VMS5bJZdDfPG<MVH);_-uQH-OLw46?`3X@g->#Etf9VsZd7-{X0wftkNbSS
+z&dyH1%j@xY=H}+I5~NZoXK`kFdfM&Yl#=p7*}Mp+EGsM1W*r^zKsDMEZ^Z);tRlDT
+zbUIT(z-8>E>Gk>pl7iL+m-Q-}PfgH5Mb+8R8ghFTd3bo3|A!;qw*i2R<IylEM%r}|
+zf9`j~=;&zQkpY+!f}lq)PoCgzdSSN{5;#RP;?xwn!8oN#r5YUcdrgH0!hzvOFxtu%
+z|DjeGkkyDsn?37XD3<m0)zsGB=;_(jG(YL;6HV;|;AjzY|G6f4v0&azm+;@bqKI?3
+z;O{Ii9eJVSxu5kLs_&}R0;h2kGHxWYA{MXZO|tp^ajAs=<^J^K<YbGC9kEG?_`U`;
+zFNGtwn$70w><W0WSO<~4k$bR2t;IAUs??a{#D8K?9{gW9&X<Mm-|ip>Xwn3)KXh%s
+z2%E>ZEc5@Y70a&;-bR%WzAk8kg$myW*ey66@G`*509Qr48-Rbj3{w3YzJ{L)h|#wI
+qc)Nueg<%FpU#PHP)cNnB?Na`}kKQT2{>^tN5PM4*CAW7U|Ljji_^9{*
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_1.ref.png b/src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_1.ref.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..65c52193399e12fb30e284412153f68da9872393
+GIT binary patch
+literal 8148
+zcmeIuzYYOG5XbR3<Xny|v>Ndi3Jq4yMRF0jo_Gr7hUz+r4uwufr&HWBC`GRjZ{W}E
+zODHbionn)jWG25)GKvD_*L@LD;Xsc?%0{Hr^4zTRxTd}Ab7#Xq%h%Taa#)Krl2CWz
+z`R<uIPBu5I&*|ma6+8qGKmY**5I_I{1Q0*~0R#}pwSc)Tiv^po`JUWsxsFOW1Q0*~
+j0R#|0009ILKmY**{wolx?M9qx<=nP+!+xZX-Ra^71!f;=
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/tests/wayland-screen-capture-visibility-tests.c b/src/tests/wayland-screen-capture-visibility-tests.c
+index 6b3aaa3..c1766a4 100644
+--- a/src/tests/wayland-screen-capture-visibility-tests.c
++++ b/src/tests/wayland-screen-capture-visibility-tests.c
+@@ -11,6 +11,7 @@
+ #include <wayland-client.h>
+ 
+ #include "clutter/clutter.h"
++#include "compositor/compositor-private.h"
+ #include "compositor/meta-window-actor-private.h"
+ #include "meta/compositor.h"
+ #include "meta/meta-backend.h"
+@@ -386,6 +387,90 @@ meta_test_wayland_client_screen_capture_visibility_shown (void)
+   finish_client_thread (&thread, &data.client_terminated);
+ }
+ 
++/**
++ * meta_test_wayland_client_screen_capture_visibility_pointer:
++ *
++ * A point counts as over an excluded window only where that window is the
++ * topmost window, so the pointer is only left out of screen casts there.
++ */
++static void
++meta_test_wayland_client_screen_capture_visibility_pointer (void)
++{
++  MapWindowThreadData hidden_data = {
++    .title = "test pointer hidden window",
++  };
++  MapWindowThreadData cover_data = {
++    .title = "test pointer cover window",
++  };
++  g_autoptr (GThread) hidden_thread = NULL;
++  g_autoptr (GThread) cover_thread = NULL;
++  MetaDisplay *display = meta_context_get_display (test_context);
++  MetaCompositor *compositor = meta_display_get_compositor (display);
++  MetaBackend *backend = meta_context_get_backend (test_context);
++  ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
++  MetaWindow *hidden_window;
++  MetaWindow *cover_window;
++  MtkRectangle rect;
++  graphene_point_t inside;
++  graphene_point_t outside;
++
++  hidden_thread = g_thread_new ("pointer hidden client thread",
++                                map_window_thread,
++                                &hidden_data);
++  hidden_window = meta_wait_for_client_window (test_context,
++                                               hidden_data.title);
++  cover_thread = g_thread_new ("pointer cover client thread",
++                               map_window_thread,
++                               &cover_data);
++  cover_window = meta_wait_for_client_window (test_context,
++                                              cover_data.title);
++  meta_wait_for_window_shown (hidden_window);
++  meta_wait_for_window_shown (cover_window);
++
++  meta_window_move_frame (hidden_window, FALSE, 50, 50);
++  meta_window_move_frame (cover_window, FALSE, 250, 250);
++  meta_window_raise (hidden_window);
++  wait_for_stage_paint (stage);
++
++  meta_window_get_frame_rect (hidden_window, &rect);
++  inside = GRAPHENE_POINT_INIT (rect.x + rect.width / 2,
++                                rect.y + rect.height / 2);
++  outside = GRAPHENE_POINT_INIT (rect.x + rect.width + 10,
++                                 rect.y + rect.height / 2);
++
++  g_assert_false (meta_compositor_is_point_in_capture_excluded_window (compositor,
++                                                                       &inside));
++
++  meta_window_set_capture_exclusion (hidden_window,
++                                     CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  g_assert_true (meta_compositor_is_point_in_capture_excluded_window (compositor,
++                                                                      &inside));
++  g_assert_false (meta_compositor_is_point_in_capture_excluded_window (compositor,
++                                                                       &outside));
++
++  /* A window stacked above the excluded window covers it. */
++  meta_window_move_frame (cover_window, FALSE, rect.x, rect.y);
++  meta_window_raise (cover_window);
++  wait_for_stage_paint (stage);
++  g_assert_false (meta_compositor_is_point_in_capture_excluded_window (compositor,
++                                                                       &inside));
++
++  meta_window_raise (hidden_window);
++  wait_for_stage_paint (stage);
++  g_assert_true (meta_compositor_is_point_in_capture_excluded_window (compositor,
++                                                                      &inside));
++
++  meta_window_set_capture_exclusion (hidden_window,
++                                     CLUTTER_CAPTURE_EXCLUSION_NONE);
++  g_assert_false (meta_compositor_is_point_in_capture_excluded_window (compositor,
++                                                                       &inside));
++
++  meta_wayland_test_driver_emit_sync_event (test_driver, 0);
++
++  finish_client_thread (&hidden_thread, &hidden_data.client_terminated);
++  finish_client_thread (&cover_thread, &cover_data.client_terminated);
++}
++
+ /**
+  * meta_test_wayland_client_screen_capture_visibility_transient:
+  *
+@@ -596,6 +681,8 @@ init_tests (void)
+                    meta_test_wayland_client_screen_capture_visibility_hidden);
+   g_test_add_func ("/wayland/client/screen-capture-visibility/shown",
+                    meta_test_wayland_client_screen_capture_visibility_shown);
++  g_test_add_func ("/wayland/client/screen-capture-visibility/pointer",
++                   meta_test_wayland_client_screen_capture_visibility_pointer);
+   g_test_add_func ("/wayland/client/screen-capture-visibility/transient",
+                    meta_test_wayland_client_screen_capture_visibility_transient);
+   g_test_add_func ("/wayland/client/screen-capture-visibility/late-transient",
