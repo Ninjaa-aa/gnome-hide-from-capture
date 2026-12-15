@@ -84,6 +84,19 @@ def monitor_connector():
     return state[1][0][0][0]
 
 
+def next_frame(sink, timeout_s):
+    """Returns the next frame of a stream, or None after timeout_s. A stream
+    sends frames only when the screen is painted, and one sent before the
+    pipeline was ready is lost, so this asks for repaints while it waits."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        shell_eval("global.stage.queue_redraw()")
+        sample = sink.emit("try-pull-sample", Gst.SECOND // 2)
+        if sample is not None:
+            return sample
+    return None
+
+
 def capture(connector):
     """Records one frame of the monitor and returns (width, height, RGB bytes)."""
     sc = "org.gnome.Mutter.ScreenCast"
@@ -118,13 +131,11 @@ def capture(connector):
             "appsink name=sink max-buffers=1 drop=true sync=false")
         sink = pipeline.get_by_name("sink")
         pipeline.set_state(Gst.State.PLAYING)
-        # A stream sends a frame when it starts and then only when the screen
-        # changes. Take the first, then ask for a repaint and prefer its frame.
-        sample = sink.emit("try-pull-sample", TIMEOUT_S * Gst.SECOND)
+        sample = next_frame(sink, TIMEOUT_S)
         if sample is None:
             raise TimeoutError("no frame from the screen cast")
-        shell_eval("global.stage.queue_redraw()")
-        sample = sink.emit("try-pull-sample", 2 * Gst.SECOND) or sample
+        # The first frame can predate the latest paint; prefer a fresh one.
+        sample = next_frame(sink, 2) or sample
         video = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
         width, height, stride = video.width, video.height, video.stride[0]
         buffer = sample.get_buffer()
