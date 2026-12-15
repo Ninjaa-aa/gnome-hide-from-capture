@@ -44,7 +44,9 @@ export default class HideFromCaptureExtension extends Extension {
         for (const window of global.display.list_all_windows())
             this._trackWindow(window);
 
-        this._service = new Service(pid => ownsWindow(this._hiddenWindows, pid));
+        this._service = new Service(
+            pid => ownsWindow(this._hiddenWindows, pid),
+            id => this._matches({appId: id, wmClass: id}));
     }
 
     disable() {

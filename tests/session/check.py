@@ -309,6 +309,11 @@ def xwayland_and_prompt(connector, baseline, panel_height):
         except GLib.Error as e:
             refused = "AccessDenied" in e.message
         check("a process without a hidden window may not open the prompt", refused)
+        hides = [call("org.gnome.Shell", "/io/github/ninjaa_aa/HideFromCapture",
+                      "io.github.ninjaa_aa.HideFromCapture1", "Hides",
+                      GLib.Variant("(s)", (app_id,)), "(b)")[0]
+                 for app_id in (X11_PROBE_CLASS, "org.example.not-listed")]
+        check("Hides reports which apps are on the list", hides == [True, False], str(hides))
         check("no prompt is left open", not shell_eval(PROMPT_OPEN))
     finally:
         probe.terminate()

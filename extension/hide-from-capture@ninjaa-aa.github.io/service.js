@@ -8,12 +8,16 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {PrivatePrompt} from './prompt.js';
 
 export const OBJECT_PATH = '/io/github/ninjaa_aa/HideFromCapture';
-export const VERSION = 1;
+export const VERSION = 2;
 
 const INTERFACE = `<node>
   <interface name="io.github.ninjaa_aa.HideFromCapture1">
     <method name="Version">
       <arg type="u" direction="out" name="version"/>
+    </method>
+    <method name="Hides">
+      <arg type="s" direction="in" name="id"/>
+      <arg type="b" direction="out" name="hidden"/>
     </method>
     <method name="Prompt">
       <arg type="s" direction="in" name="title"/>
@@ -28,16 +32,20 @@ const MAX_LABEL = 200;
 
 /**
  * The extension's D-Bus service on GNOME Shell's own connection (bus name
- * org.gnome.Shell). Prompt is only for processes that own a window the
- * extension hides, so another app can't use the box to read typing.
+ * org.gnome.Shell). Hides tells an app whether its windows will be hidden.
+ * Prompt is only for processes that own a window the extension hides, so
+ * another app can't use the box to read typing.
  */
 export class Service {
     /**
      * @param {(pid: number) => boolean} ownsHiddenWindow - whether a process
      *   owns a window the extension hides
+     * @param {(id: string) => boolean} hidesId - whether windows with this
+     *   app id or WM class are on the hidden list
      */
-    constructor(ownsHiddenWindow) {
+    constructor(ownsHiddenWindow, hidesId) {
         this._ownsHiddenWindow = ownsHiddenWindow;
+        this._hidesId = hidesId;
         this._prompt = null;
         this._dbus = Gio.DBusExportedObject.wrapJSObject(INTERFACE, this);
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
@@ -56,6 +64,10 @@ export class Service {
 
     Version() {
         return VERSION;
+    }
+
+    Hides(id) {
+        return this._hidesId(id.slice(0, MAX_LABEL));
     }
 
     async PromptAsync([title, placeholder], invocation) {

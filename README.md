@@ -100,9 +100,12 @@ The prompt is a D-Bus method on GNOME Shell's connection:
 bus name   org.gnome.Shell
 object     /io/github/ninjaa_aa/HideFromCapture
 interface  io.github.ninjaa_aa.HideFromCapture1
-  Version() -> (u version)                      currently 1
+  Version() -> (u version)                      currently 2
+  Hides(s id) -> (b hidden)
   Prompt(s title, s placeholder) -> (b answered, s text)
 ```
+
+`Hides` says whether windows with this app id or WM class are on the hidden list, so an app can tell its user when it isn't. Version 2 added it. The interface is only exported when Mutter has the capture-exclusion patch.
 
 `Prompt` returns when the presenter presses Enter (`answered` true) or Esc (false). It also closes, unanswered, when the window focus changes or the screen locks. Only a process that owns a window the extension hides may call it, and one prompt is open at a time. [Presenter Assist](https://github.com/Ninjaa-aa/presenter-assist-rs) uses it.
 
