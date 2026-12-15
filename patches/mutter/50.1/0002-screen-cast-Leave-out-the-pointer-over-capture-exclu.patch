@@ -1,7 +1,7 @@
-From 239b079447732a9eb8f5119e0d6e9d66836e993d Mon Sep 17 00:00:00 2001
+From ca1cb190e0a1520dd88bc7bfc6593188bc699aee Mon Sep 17 00:00:00 2001
 From: Ninjaa-aa <hammadzahid254@gmail.com>
 Date: Tue, 15 Dec 2026 11:41:08 +0500
-Subject: [PATCH 2/2] screen-cast: Leave out the pointer over capture excluded
+Subject: [PATCH 2/3] screen-cast: Leave out the pointer over capture excluded
  windows
 
 A capture excluded window is left out of screen casts, but the pointer
@@ -24,13 +24,15 @@ from the cast as soon as it moves over the excluded window.
  src/backends/meta-screen-cast-stream.h        |   2 +
  .../meta-screen-cast-virtual-stream-src.c     |   4 +-
  src/compositor/compositor-private.h           |   4 +
- src/compositor/compositor.c                   |  39 ++++++
+ src/compositor/compositor.c                   |  49 +++++++
+ src/compositor/meta-window-actor-private.h    |   2 +
+ src/compositor/meta-window-actor.c            |   7 +
  src/tests/cursor-tests-screen-cast-client.c   |   5 +-
  src/tests/cursor-tests.c                      | 126 ++++++++++++++----
  ...rsor_screen-cast-excluded-window_0.ref.png | Bin 0 -> 9445 bytes
  ...rsor_screen-cast-excluded-window_1.ref.png | Bin 0 -> 8148 bytes
  .../wayland-screen-capture-visibility-tests.c |  87 ++++++++++++
- 12 files changed, 288 insertions(+), 33 deletions(-)
+ 14 files changed, 307 insertions(+), 33 deletions(-)
  create mode 100644 src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_0.ref.png
  create mode 100644 src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_1.ref.png
 
@@ -193,10 +195,10 @@ index 4481017..ccb7e4a 100644
 +gboolean meta_compositor_is_point_in_capture_excluded_window (MetaCompositor         *compositor,
 +                                                              const graphene_point_t *point);
 diff --git a/src/compositor/compositor.c b/src/compositor/compositor.c
-index 09fa036..b6a6dc6 100644
+index 09fa036..50fa1eb 100644
 --- a/src/compositor/compositor.c
 +++ b/src/compositor/compositor.c
-@@ -641,6 +641,45 @@ sync_actor_stacking (MetaCompositor *compositor)
+@@ -641,6 +641,55 @@ sync_actor_stacking (MetaCompositor *compositor)
    g_list_free (backgrounds);
  }
  
@@ -217,7 +219,18 @@ index 09fa036..b6a6dc6 100644
 +{
 +  MetaCompositorPrivate *priv =
 +    meta_compositor_get_instance_private (compositor);
++  ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (priv->backend));
 +  GList *l;
++
++  /* This runs for every frame and pointer move of a screen capture; skip
++   * the window walk while no window is excluded. */
++  for (l = clutter_stage_peek_stage_views (stage); l; l = l->next)
++    {
++      if (clutter_stage_view_has_capture_exclusions (l->data))
++        break;
++    }
++  if (!l)
++    return FALSE;
 +
 +  for (l = g_list_last (priv->windows); l; l = l->prev)
 +    {
@@ -232,8 +245,7 @@ index 09fa036..b6a6dc6 100644
 +      if (!mtk_rectangle_contains_pointf (&frame_rect, point->x, point->y))
 +        continue;
 +
-+      return clutter_actor_get_capture_exclusion (CLUTTER_ACTOR (window_actor)) !=
-+             CLUTTER_CAPTURE_EXCLUSION_NONE;
++      return meta_window_actor_is_capture_excluded (window_actor);
 +    }
 +
 +  return FALSE;
@@ -242,6 +254,37 @@ index 09fa036..b6a6dc6 100644
  /*
   * Find the top most window that is visible on the screen. The intention of
   * this is to avoid offscreen windows that isn't actually part of the visible
+diff --git a/src/compositor/meta-window-actor-private.h b/src/compositor/meta-window-actor-private.h
+index 7308bb5..ef9bc16 100644
+--- a/src/compositor/meta-window-actor-private.h
++++ b/src/compositor/meta-window-actor-private.h
+@@ -46,6 +46,8 @@ typedef enum
+ 
+ void meta_window_actor_queue_destroy   (MetaWindowActor *self);
+ 
++gboolean meta_window_actor_is_capture_excluded (MetaWindowActor *self);
++
+ gboolean meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
+                                                    ClutterPaintContext *paint_context);
+ 
+diff --git a/src/compositor/meta-window-actor.c b/src/compositor/meta-window-actor.c
+index 3cecbb9..2e3c9e6 100644
+--- a/src/compositor/meta-window-actor.c
++++ b/src/compositor/meta-window-actor.c
+@@ -309,6 +309,13 @@ window_appears_focused_notify (MetaWindow *mw,
+   clutter_actor_queue_redraw (CLUTTER_ACTOR (data));
+ }
+ 
++gboolean
++meta_window_actor_is_capture_excluded (MetaWindowActor *self)
++{
++  return clutter_actor_get_capture_exclusion (CLUTTER_ACTOR (self)) ==
++         CLUTTER_CAPTURE_EXCLUSION_HIDDEN;
++}
++
+ gboolean
+ meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
+                                           ClutterPaintContext *paint_context)
 diff --git a/src/tests/cursor-tests-screen-cast-client.c b/src/tests/cursor-tests-screen-cast-client.c
 index d597e54..11e64bb 100644
 --- a/src/tests/cursor-tests-screen-cast-client.c

@@ -1,8 +1,8 @@
-From a31b9c54d65f1e6ac792e318598967cd2dda4da3 Mon Sep 17 00:00:00 2001
+From a28a2475446cf1dd3a1c01c8e90aad44a81cac9d Mon Sep 17 00:00:00 2001
 From: Ninjaa-aa <hammadzahid254@gmail.com>
 Date: Tue, 15 Dec 2026 13:13:57 +0500
-Subject: [PATCH] compositor: Let capture excluded windows not cover what is
- behind them
+Subject: [PATCH 3/3] compositor: Let capture excluded windows not cover what
+ is behind them
 
 meta_compositor_real_before_paint() runs meta_cullable_cull_unobscured()
 once per frame, without a paint context, and every paint of the frame
@@ -33,13 +33,13 @@ an excluded window recorded the black area; it now shows the white
 background, with no pointer.
 ---
  src/compositor/meta-surface-actor.h           |   2 +
- src/compositor/meta-window-actor-private.h    |   7 +
+ src/compositor/meta-window-actor-private.h    |   5 +
  src/compositor/meta-window-actor-wayland.c    |   8 +
  src/compositor/meta-window-actor-x11.c        |   8 +
- src/compositor/meta-window-actor.c            |  35 +++-
+ src/compositor/meta-window-actor.c            |  28 ++-
  ...rsor_screen-cast-excluded-window_1.ref.png | Bin 8148 -> 8593 bytes
  .../wayland-screen-capture-visibility-tests.c | 189 ++++++++++++++++++
- 7 files changed, 247 insertions(+), 2 deletions(-)
+ 7 files changed, 238 insertions(+), 2 deletions(-)
 
 diff --git a/src/compositor/meta-surface-actor.h b/src/compositor/meta-surface-actor.h
 index ff31101..cf717bf 100644
@@ -62,15 +62,13 @@ index ff31101..cf717bf 100644
  
  gboolean meta_surface_actor_is_effectively_obscured (MetaSurfaceActor *self);
 diff --git a/src/compositor/meta-window-actor-private.h b/src/compositor/meta-window-actor-private.h
-index 7308bb5..b475e25 100644
+index ef9bc16..b475e25 100644
 --- a/src/compositor/meta-window-actor-private.h
 +++ b/src/compositor/meta-window-actor-private.h
-@@ -46,6 +46,12 @@ typedef enum
+@@ -48,6 +48,10 @@ void meta_window_actor_queue_destroy   (MetaWindowActor *self);
  
- void meta_window_actor_queue_destroy   (MetaWindowActor *self);
+ gboolean meta_window_actor_is_capture_excluded (MetaWindowActor *self);
  
-+gboolean meta_window_actor_is_capture_excluded (MetaWindowActor *self);
-+
 +void meta_window_actor_cull_unobscured_excluded (MetaWindowActor     *self,
 +                                                 MtkRegion           *unobscured_region,
 +                                                 ClutterPaintContext *paint_context);
@@ -78,7 +76,7 @@ index 7308bb5..b475e25 100644
  gboolean meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
                                                     ClutterPaintContext *paint_context);
  
-@@ -85,6 +91,7 @@ void     meta_window_actor_queue_frame_drawn   (MetaWindowActor *self,
+@@ -87,6 +91,7 @@ void     meta_window_actor_queue_frame_drawn   (MetaWindowActor *self,
  void meta_window_actor_effect_completed (MetaWindowActor  *actor,
                                           MetaPluginEffect  event);
  
@@ -125,7 +123,7 @@ index de964d9..fd36100 100644
                                            paint_context);
  }
 diff --git a/src/compositor/meta-window-actor.c b/src/compositor/meta-window-actor.c
-index 3cecbb9..865c165 100644
+index 2e3c9e6..865c165 100644
 --- a/src/compositor/meta-window-actor.c
 +++ b/src/compositor/meta-window-actor.c
 @@ -25,6 +25,7 @@
@@ -136,17 +134,10 @@ index 3cecbb9..865c165 100644
  #include "compositor/meta-shaped-texture-private.h"
  #include "compositor/meta-surface-actor.h"
  #include "compositor/meta-window-actor-private.h"
-@@ -309,6 +310,37 @@ window_appears_focused_notify (MetaWindow *mw,
-   clutter_actor_queue_redraw (CLUTTER_ACTOR (data));
+@@ -316,6 +317,30 @@ meta_window_actor_is_capture_excluded (MetaWindowActor *self)
+          CLUTTER_CAPTURE_EXCLUSION_HIDDEN;
  }
  
-+gboolean
-+meta_window_actor_is_capture_excluded (MetaWindowActor *self)
-+{
-+  return clutter_actor_get_capture_exclusion (CLUTTER_ACTOR (self)) ==
-+         CLUTTER_CAPTURE_EXCLUSION_HIDDEN;
-+}
-+
 +/**
 + * meta_window_actor_cull_unobscured_excluded:
 + * @self: a capture excluded #MetaWindowActor
@@ -174,7 +165,7 @@ index 3cecbb9..865c165 100644
  gboolean
  meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
                                            ClutterPaintContext *paint_context)
-@@ -318,8 +350,7 @@ meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
+@@ -325,8 +350,7 @@ meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
          CLUTTER_PAINT_FLAG_SCREEN_CAPTURE))
      return FALSE;
  
@@ -430,6 +421,3 @@ index c1766a4..f24a080 100644
  
    test_context = context;
  
--- 
-2.53.0
-
