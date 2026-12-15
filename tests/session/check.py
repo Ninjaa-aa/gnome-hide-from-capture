@@ -159,7 +159,22 @@ def next_frame(sink, timeout_s):
 
 
 def capture(connector):
-    """Records one frame of the monitor and returns (width, height, RGB bytes)."""
+    """Records one frame of the monitor and returns (width, height, RGB bytes).
+    A new stream right after GNOME Shell starts can stay silent, so a stream
+    that sends nothing is replaced once by a fresh session."""
+    try:
+        return record_frame(connector)
+    except NoFrame as e:
+        print(f"check.py: {e}; starting a new screen cast session", file=sys.stderr)
+        return record_frame(connector)
+
+
+class NoFrame(TimeoutError):
+    pass
+
+
+def record_frame(connector):
+    """One screen cast session that records one frame of the monitor."""
     sc = "org.gnome.Mutter.ScreenCast"
     session_path = call(sc, "/org/gnome/Mutter/ScreenCast", sc, "CreateSession",
                         GLib.Variant("(a{sv})", ({},)), "(o)")[0]
@@ -194,7 +209,9 @@ def capture(connector):
         pipeline.set_state(Gst.State.PLAYING)
         sample = next_frame(sink, TIMEOUT_S)
         if sample is None:
-            raise TimeoutError("no frame from the screen cast")
+            message = pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR)
+            detail = message.parse_error()[0].message if message else "no error reported"
+            raise NoFrame(f"no frame from the screen cast ({detail})")
         # The first frame can predate the latest paint; prefer a fresh one.
         sample = next_frame(sink, 2) or sample
         video = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
