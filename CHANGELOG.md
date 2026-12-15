@@ -9,4 +9,6 @@ First version, for Ubuntu 26.04 with Mutter `50.1-0ubuntu2.6`.
 - Mutter patch `0003`: show what is behind an opaque capture-excluded window, instead of a black area.
 - GNOME Shell extension "Hide from Capture": hides the windows of listed apps from screen captures and window lists.
 - Scripts to save the stock packages, build, install, and roll back.
+- Extension: a private prompt over D-Bus, so a hidden app can take typed text without moving window focus. The box is left out of captures and never under the pointer.
+- Tests: XWayland windows and the private prompt in the end-to-end checks.
 - Tests: Mutter's suite with new tests, extension unit tests, and end-to-end checks in a headless GNOME Shell.

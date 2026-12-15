@@ -88,6 +88,26 @@ With the extension off, or with an empty list, the patched Mutter behaves like s
 
 The extension stays on while the screen is locked, so hidden windows don't appear in a running share as the screen locks. It shows nothing on the lock screen.
 
+Windows that run through XWayland (X11 apps) are hidden the same way, matched by WM class.
+
+### Typing without moving focus
+
+Clicking into a hidden window to type would take keyboard focus from the app you present, and viewers would see it turn inactive. Instead, a hidden app can ask the extension for a private prompt: a text box that GNOME Shell draws above everything and leaves out of screen captures. It takes the keyboard without changing which window has focus, so the presented app keeps its active title bar and its place in the dock. The pointer passes over the box and keeps its shape.
+
+The prompt is a D-Bus method on GNOME Shell's connection:
+
+```
+bus name   org.gnome.Shell
+object     /io/github/ninjaa_aa/HideFromCapture
+interface  io.github.ninjaa_aa.HideFromCapture1
+  Version() -> (u version)                      currently 1
+  Prompt(s title, s placeholder) -> (b answered, s text)
+```
+
+`Prompt` returns when the presenter presses Enter (`answered` true) or Esc (false). It also closes, unanswered, when the window focus changes or the screen locks. Only a process that owns a window the extension hides may call it, and one prompt is open at a time. [Presenter Assist](https://github.com/Ninjaa-aa/presenter-assist-rs) uses it.
+
+While the box is open, the focused app keeps keyboard focus but gets no keys; its text caret may keep blinking.
+
 ## What is and isn't hidden
 
 Hidden from full-screen, window and area shares that go through GNOME's screen-sharing portal or Mutter's ScreenCast API, which is what browsers, Zoom, OBS and GNOME's screen recorder use:
@@ -99,7 +119,7 @@ Not hidden:
 
 - your own screenshots with GNOME's screenshot tool (they use a different path; see [docs/research/gnome-shell.md](docs/research/gnome-shell.md));
 - notifications the app sends;
-- keyboard focus: if you click into a hidden window, the app you are presenting looks inactive. Use apps that work through keyboard shortcuts and never take focus;
+- keyboard focus: if you click into a hidden window, the app you are presenting looks inactive. Use apps that work through keyboard shortcuts and never take focus, and type through the private prompt (above);
 - photos of your screen, or a capture device on the video output;
 - a hidden window being fullscreen: GNOME Shell hides the top bar over a fullscreen window, so viewers would see the top bar disappear. Keep hidden windows out of fullscreen.
 
