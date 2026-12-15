@@ -1,0 +1,2801 @@
+From 851f2bca7c42efb4874230cb87e4a20bf470bc26 Mon Sep 17 00:00:00 2001
+From: Hans Wakaba <hwakaba@ya.ru>
+Date: Tue, 15 Dec 2026 11:16:59 +0500
+Subject: [PATCH 1/2] core: Add per-window screen capture exclusion
+
+Allow excluding individual windows from screen captures. A window with
+the capture-exclusion property set to HIDDEN is left out of screen casts
+and screenshots taken with the CLUTTER_PAINT_FLAG_SCREEN_CAPTURE paint
+flag, while it keeps being painted normally on the outputs. What is
+behind the window shows through in the capture.
+
+Stage views keep a count of excluded actors, so screen casts only fall
+back to painting the stage instead of copying the scanout buffer or
+blitting the view while an excluded window is on that view.
+
+Screen casts can opt out with the new is-screen-capture stream option,
+e.g. for virtual monitors that are actual output.
+
+Backport of GNOME/mutter!5466 (commits 1dd1cdc, a653f43, 3fa4808 and
+e1dc815) to Mutter 50.1 by Ninjaa-aa:
+- The stream sources use the 50.1 meta-screen-cast-* names, and
+  is-screen-capture is carried as META_SCREEN_CAST_FLAG_IS_SCREEN_CAPTURE
+  instead of a new stream property.
+- META_SCREEN_CAST_API_VERSION stays at 4, so clients do not assume the
+  other features of newer API versions.
+- The X11 tests are dropped, as 50.1 lacks the X11 test framework.
+- The test waits for stage paints with a local helper, as 50.1's
+  meta_wait_for_paint() takes a MetaContext and can return on a frame
+  painted before the change being tested.
+- Of the style fixes in a653f43, only the one in the test driver
+  applies; the other files were ported by hand onto 50.1's code, and
+  .gitattributes is left out.
+
+Closes: https://gitlab.gnome.org/GNOME/mutter/-/issues/2186
+---
+ clutter/clutter/clutter-actor.c               | 145 +++-
+ clutter/clutter/clutter-actor.h               |   5 +
+ clutter/clutter/clutter-enums.h               |  13 +
+ clutter/clutter/clutter-offscreen-effect.c    |  19 +-
+ clutter/clutter/clutter-paint-context.h       |   1 +
+ clutter/clutter/clutter-stage-view-private.h  |   6 +
+ clutter/clutter/clutter-stage-view.c          |  40 ++
+ clutter/clutter/clutter-stage-view.h          |   3 +
+ clutter/clutter/clutter-stage.c               |   6 +-
+ .../org.gnome.Mutter.ScreenCast.xml           |  27 +
+ .../meta-screen-cast-area-stream-src.c        |  22 +-
+ .../meta-screen-cast-monitor-stream-src.c     |  28 +-
+ src/backends/meta-screen-cast-session.c       |  28 +
+ src/backends/meta-screen-cast-stream.c        |  51 ++
+ src/backends/meta-screen-cast-stream.h        |   4 +
+ .../meta-screen-cast-virtual-stream-src.c     |  29 +-
+ .../meta-screen-cast-window-stream-src.c      |  10 +-
+ src/backends/meta-screen-cast-window.c        |  12 +-
+ src/backends/meta-screen-cast-window.h        |  16 +-
+ src/backends/meta-screen-cast.h               |   1 +
+ src/compositor/compositor.c                   |   9 +-
+ src/compositor/meta-background-actor.c        |  10 +-
+ src/compositor/meta-background-group.c        |  22 +-
+ src/compositor/meta-cullable.c                |  54 +-
+ src/compositor/meta-cullable.h                |  30 +-
+ src/compositor/meta-surface-actor.c           |  10 +-
+ src/compositor/meta-window-actor-private.h    |   3 +
+ src/compositor/meta-window-actor-wayland.c    |  41 +-
+ src/compositor/meta-window-actor-x11.c        |  24 +-
+ src/compositor/meta-window-actor.c            |  56 +-
+ src/compositor/meta-window-group.c            |  22 +-
+ src/core/window-private.h                     |   2 +
+ src/core/window.c                             |  82 +++
+ src/meta/window.h                             |   8 +
+ src/tests/meson.build                         |  12 +
+ src/tests/meta-test-utils.c                   |  46 ++
+ src/tests/meta-test-utils.h                   |  13 +
+ src/tests/screen-cast-client-driver.c         | 135 +++-
+ .../wayland-screen-capture-visibility-tests.c | 632 ++++++++++++++++++
+ 39 files changed, 1493 insertions(+), 184 deletions(-)
+ create mode 100644 src/tests/wayland-screen-capture-visibility-tests.c
+
+diff --git a/clutter/clutter/clutter-actor.c b/clutter/clutter/clutter-actor.c
+index 82d89da..3ca2edd 100644
+--- a/clutter/clutter/clutter-actor.c
++++ b/clutter/clutter/clutter-actor.c
+@@ -700,6 +700,8 @@ struct _ClutterActorPrivate
+   GList *stage_views;
+   GList *grabs;
+ 
++  ClutterCaptureExclusion capture_exclusion;
++
+   unsigned int n_pointers;
+   unsigned int implicitly_grabbed_count;
+ 
+@@ -747,6 +749,7 @@ struct _ClutterActorPrivate
+   guint had_effects_on_last_paint_volume_update : 1;
+   guint needs_update_stage_views    : 1;
+   guint clear_stage_views_needs_stage_views_changed : 1;
++  guint capture_exclusion_counted : 1;
+   guint needs_redraw : 1;
+   guint needs_finish_layout : 1;
+   guint stage_relative_modelview_valid : 1;
+@@ -859,6 +862,8 @@ enum
+   PROP_FIRST_CHILD,
+   PROP_LAST_CHILD,
+ 
++  PROP_CAPTURE_EXCLUSION,
++
+   PROP_CONTENT,
+   PROP_CONTENT_GRAVITY,
+   PROP_CONTENT_BOX,
+@@ -878,6 +883,10 @@ enum
+ 
+ static GParamSpec *obj_props[PROP_LAST];
+ 
++static void sync_capture_exclusion_count (ClutterActor *self,
++                                          GList        *old_views,
++                                          GList        *new_views);
++
+ enum
+ {
+   SHOW,
+@@ -3522,6 +3531,11 @@ clutter_actor_paint (ClutterActor        *self,
+   priv = self->priv;
+   priv->propagated_one_redraw = FALSE;
+ 
++  if ((clutter_paint_context_get_paint_flags (paint_context) &
++       CLUTTER_PAINT_FLAG_SCREEN_CAPTURE) &&
++      priv->capture_exclusion != CLUTTER_CAPTURE_EXCLUSION_NONE)
++    return;
++
+   /* It's an important optimization that we consider painting of
+    * actors with 0 opacity to be a NOP... */
+   if (/* ignore top-levels, since they might be transparent */
+@@ -4695,6 +4709,10 @@ clutter_actor_set_property (GObject      *object,
+       clutter_actor_set_request_mode (actor, g_value_get_enum (value));
+       break;
+ 
++    case PROP_CAPTURE_EXCLUSION:
++      clutter_actor_set_capture_exclusion (actor, g_value_get_enum (value));
++      break;
++
+     case PROP_Z_POSITION:
+       clutter_actor_set_z_position (actor, g_value_get_float (value));
+       break;
+@@ -5038,6 +5056,10 @@ clutter_actor_get_property (GObject    *object,
+       g_value_set_enum (value, priv->request_mode);
+       break;
+ 
++    case PROP_CAPTURE_EXCLUSION:
++      g_value_set_enum (value, priv->capture_exclusion);
++      break;
++
+     case PROP_ALLOCATION:
+       g_value_set_boxed (value, &priv->allocation);
+       break;
+@@ -5391,6 +5413,8 @@ clutter_actor_dispose (GObject *object)
+ 
+   maybe_unset_key_focus (self);
+ 
++  sync_capture_exclusion_count (self, priv->stage_views, NULL);
++
+   /* Stop the emission of any property change */
+   g_object_freeze_notify (object);
+ 
+@@ -6145,6 +6169,23 @@ clutter_actor_class_init (ClutterActorClass *klass)
+                        G_PARAM_STATIC_STRINGS |
+                        G_PARAM_EXPLICIT_NOTIFY);
+ 
++  /**
++   * ClutterActor:capture-exclusion:
++   *
++   * How the actor appears in screen captures, e.g. screenshots and
++   * screencasts. An actor with a value other than
++   * %CLUTTER_CAPTURE_EXCLUSION_NONE is left out of paints
++   * carrying the %CLUTTER_PAINT_FLAG_SCREEN_CAPTURE flag, and the stage views
++   * the actor is on report that capturing them requires redrawing.
++   */
++  obj_props[PROP_CAPTURE_EXCLUSION] =
++    g_param_spec_enum ("capture-exclusion", NULL, NULL,
++                       CLUTTER_TYPE_CAPTURE_EXCLUSION,
++                       CLUTTER_CAPTURE_EXCLUSION_NONE,
++                       G_PARAM_READWRITE |
++                       G_PARAM_STATIC_STRINGS |
++                       G_PARAM_EXPLICIT_NOTIFY);
++
+   /**
+    * ClutterActor:z-position:
+    *
+@@ -9367,6 +9408,88 @@ clutter_actor_get_request_mode (ClutterActor *self)
+   return self->priv->request_mode;
+ }
+ 
++static void
++sync_capture_exclusion_count (ClutterActor *self,
++                              GList        *old_views,
++                              GList        *new_views)
++{
++  ClutterActorPrivate *priv = self->priv;
++  gboolean should_count;
++  GList *l;
++
++  should_count =
++    priv->capture_exclusion != CLUTTER_CAPTURE_EXCLUSION_NONE &&
++    new_views != NULL;
++
++  if (should_count == priv->capture_exclusion_counted &&
++      old_views == new_views)
++    return;
++
++  if (priv->capture_exclusion_counted)
++    {
++      for (l = old_views; l; l = l->next)
++        clutter_stage_view_dec_capture_exclusion (l->data);
++    }
++
++  if (should_count)
++    {
++      for (l = new_views; l; l = l->next)
++        clutter_stage_view_inc_capture_exclusion (l->data);
++    }
++
++  priv->capture_exclusion_counted = should_count;
++}
++
++/**
++ * clutter_actor_set_capture_exclusion:
++ * @self: a #ClutterActor
++ * @exclusion: the #ClutterCaptureExclusion
++ *
++ * Sets how @self appears in screen captures. See
++ * [property@Clutter.Actor:capture-exclusion].
++ */
++void
++clutter_actor_set_capture_exclusion (ClutterActor           *self,
++                                     ClutterCaptureExclusion exclusion)
++{
++  ClutterActorPrivate *priv;
++
++  g_return_if_fail (CLUTTER_IS_ACTOR (self));
++  g_return_if_fail (exclusion >= CLUTTER_CAPTURE_EXCLUSION_NONE &&
++                    exclusion <= CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++
++  priv = self->priv;
++
++  if (priv->capture_exclusion == exclusion)
++    return;
++
++  priv->capture_exclusion = exclusion;
++
++  sync_capture_exclusion_count (self, priv->stage_views, priv->stage_views);
++
++  g_object_notify_by_pspec (G_OBJECT (self),
++                            obj_props[PROP_CAPTURE_EXCLUSION]);
++
++  clutter_actor_queue_redraw (self);
++}
++
++/**
++ * clutter_actor_get_capture_exclusion:
++ * @self: a #ClutterActor
++ *
++ * Retrieves how @self appears in screen captures.
++ *
++ * Returns: the #ClutterCaptureExclusion of @self
++ */
++ClutterCaptureExclusion
++clutter_actor_get_capture_exclusion (ClutterActor *self)
++{
++  g_return_val_if_fail (CLUTTER_IS_ACTOR (self),
++                        CLUTTER_CAPTURE_EXCLUSION_NONE);
++
++  return self->priv->capture_exclusion;
++}
++
+ /* variant of set_width() without checks and without notification
+  * freeze+thaw, for internal usage only
+  */
+@@ -14737,6 +14860,8 @@ clear_stage_views_cb (ClutterActor *actor,
+ 
+   old_stage_views = g_steal_pointer (&actor->priv->stage_views);
+ 
++  sync_capture_exclusion_count (actor, old_stage_views, NULL);
++
+   if (old_stage_views || CLUTTER_ACTOR_IS_TOPLEVEL (actor))
+     actor->priv->clear_stage_views_needs_stage_views_changed = TRUE;
+ 
+@@ -14959,19 +15084,17 @@ update_stage_views (ClutterActor *self)
+       g_warning ("Can't update stage views actor %s is on because it needs an "
+                  "allocation.", _clutter_actor_get_debug_name (self));
+       priv->stage_views = g_list_copy (clutter_stage_peek_stage_views (stage));
+-      goto out;
+     }
++  else
++    {
++      clutter_actor_get_transformed_extents (self, &bounding_rect);
+ 
+-  clutter_actor_get_transformed_extents (self, &bounding_rect);
+-
+-  if (bounding_rect.size.width == 0.0 ||
+-      bounding_rect.size.height == 0.0)
+-    goto out;
+-
+-  priv->stage_views = clutter_stage_get_views_for_rect (stage,
+-                                                        &bounding_rect);
+-
+-out:
++      if (bounding_rect.size.width != 0.0 &&
++          bounding_rect.size.height != 0.0)
++        priv->stage_views = clutter_stage_get_views_for_rect (stage,
++                                                              &bounding_rect);
++    }
++  sync_capture_exclusion_count (self, old_stage_views, priv->stage_views);
+   if (!sorted_lists_equal (old_stage_views, priv->stage_views))
+     g_signal_emit (self, actor_signals[STAGE_VIEWS_CHANGED], 0);
+ }
+diff --git a/clutter/clutter/clutter-actor.h b/clutter/clutter/clutter-actor.h
+index 4bf492e..43396a0 100644
+--- a/clutter/clutter/clutter-actor.h
++++ b/clutter/clutter/clutter-actor.h
+@@ -353,6 +353,11 @@ void                            clutter_actor_set_request_mode
+ CLUTTER_EXPORT
+ ClutterRequestMode              clutter_actor_get_request_mode                  (ClutterActor                *self);
+ CLUTTER_EXPORT
++void                            clutter_actor_set_capture_exclusion            (ClutterActor                *self,
++                                                                                ClutterCaptureExclusion      exclusion);
++CLUTTER_EXPORT
++ClutterCaptureExclusion         clutter_actor_get_capture_exclusion            (ClutterActor                *self);
++CLUTTER_EXPORT
+ void                            clutter_actor_get_preferred_width               (ClutterActor                *self,
+                                                                                  gfloat                       for_height,
+                                                                                  gfloat                      *min_width_p,
+diff --git a/clutter/clutter/clutter-enums.h b/clutter/clutter/clutter-enums.h
+index e4e217a..0962df4 100644
+--- a/clutter/clutter/clutter-enums.h
++++ b/clutter/clutter/clutter-enums.h
+@@ -60,6 +60,19 @@ typedef enum /*< prefix=CLUTTER_REQUEST >*/
+   CLUTTER_REQUEST_CONTENT_SIZE
+ } ClutterRequestMode;
+ 
++/**
++ * ClutterCaptureExclusion:
++ * @CLUTTER_CAPTURE_EXCLUSION_NONE: the actor is included in screen captures
++ * @CLUTTER_CAPTURE_EXCLUSION_HIDDEN: the actor is left out of screen captures
++ *
++ * How an actor appears in screen captures, e.g. screenshots and screencasts.
++ */
++typedef enum /*< prefix=CLUTTER_CAPTURE_EXCLUSION >*/
++{
++  CLUTTER_CAPTURE_EXCLUSION_NONE,
++  CLUTTER_CAPTURE_EXCLUSION_HIDDEN,
++} ClutterCaptureExclusion;
++
+ /**
+  * ClutterAnimationMode:
+  * @CLUTTER_CUSTOM_MODE: custom progress function
+diff --git a/clutter/clutter/clutter-offscreen-effect.c b/clutter/clutter/clutter-offscreen-effect.c
+index 8a046e5..81a3c30 100644
+--- a/clutter/clutter/clutter-offscreen-effect.c
++++ b/clutter/clutter/clutter-offscreen-effect.c
+@@ -123,6 +123,7 @@ typedef struct _ClutterOffscreenEffectPrivate
+   int target_height;
+ 
+   gulong purge_handler_id;
++  gboolean is_screen_capture;
+ } ClutterOffscreenEffectPrivate;
+ 
+ G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (ClutterOffscreenEffect,
+@@ -558,6 +559,7 @@ clutter_offscreen_effect_paint (ClutterEffect           *effect,
+     clutter_offscreen_effect_get_instance_private (self);
+   ClutterEffectClass *parent_class =
+     CLUTTER_EFFECT_CLASS (clutter_offscreen_effect_parent_class);
++  gboolean is_screen_capture;
+ 
+   if (flags & CLUTTER_EFFECT_PAINT_BYPASS_EFFECT)
+     {
+@@ -566,11 +568,20 @@ clutter_offscreen_effect_paint (ClutterEffect           *effect,
+       return;
+     }
+ 
+-  /* If we've already got a cached image and the actor hasn't been redrawn
+-   * then we can just use the cached image in the FBO.
++  is_screen_capture =
++    (clutter_paint_context_get_paint_flags (paint_context) &
++     CLUTTER_PAINT_FLAG_SCREEN_CAPTURE) != 0;
++
++  /* Capture paints can omit descendants that are visible on screen, so a
++   * cached image must be redrawn when switching between these paint modes.
+    */
+-  if (priv->offscreen == NULL || (flags & CLUTTER_EFFECT_PAINT_ACTOR_DIRTY))
+-    parent_class->paint (effect, node, paint_context, flags);
++  if (priv->offscreen == NULL ||
++      (flags & CLUTTER_EFFECT_PAINT_ACTOR_DIRTY) ||
++      priv->is_screen_capture != is_screen_capture)
++    {
++      priv->is_screen_capture = is_screen_capture;
++      parent_class->paint (effect, node, paint_context, flags);
++    }
+   else
+     clutter_offscreen_effect_paint_texture (self, node, paint_context);
+ }
+diff --git a/clutter/clutter/clutter-paint-context.h b/clutter/clutter/clutter-paint-context.h
+index 321c86e..2cfb806 100644
+--- a/clutter/clutter/clutter-paint-context.h
++++ b/clutter/clutter/clutter-paint-context.h
+@@ -34,6 +34,7 @@ typedef enum _ClutterPaintFlag
+   CLUTTER_PAINT_FLAG_NO_CURSORS = 1 << 0,
+   CLUTTER_PAINT_FLAG_FORCE_CURSORS = 1 << 1,
+   CLUTTER_PAINT_FLAG_CLEAR = 1 << 2,
++  CLUTTER_PAINT_FLAG_SCREEN_CAPTURE = 1 << 3,
+ } ClutterPaintFlag;
+ 
+ #define CLUTTER_TYPE_PAINT_CONTEXT (clutter_paint_context_get_type ())
+diff --git a/clutter/clutter/clutter-stage-view-private.h b/clutter/clutter/clutter-stage-view-private.h
+index 31ac7e1..f6f206c 100644
+--- a/clutter/clutter/clutter-stage-view-private.h
++++ b/clutter/clutter/clutter-stage-view-private.h
+@@ -46,6 +46,12 @@ void clutter_stage_view_invalidate_projection (ClutterStageView *view);
+ void clutter_stage_view_set_projection (ClutterStageView        *view,
+                                         const graphene_matrix_t *matrix);
+ 
++CLUTTER_EXPORT
++void clutter_stage_view_inc_capture_exclusion (ClutterStageView *view);
++
++CLUTTER_EXPORT
++void clutter_stage_view_dec_capture_exclusion (ClutterStageView *view);
++
+ CLUTTER_EXPORT
+ void clutter_stage_view_add_redraw_clip (ClutterStageView   *view,
+                                          const MtkRectangle *clip);
+diff --git a/clutter/clutter/clutter-stage-view.c b/clutter/clutter/clutter-stage-view.c
+index aedd5f6..06d44c4 100644
+--- a/clutter/clutter/clutter-stage-view.c
++++ b/clutter/clutter/clutter-stage-view.c
+@@ -85,6 +85,8 @@ typedef struct _ClutterStageViewPrivate
+ 
+   CoglScanout *next_scanout;
+ 
++  int n_capture_exclusions;
++
+   gboolean has_redraw_clip;
+   MtkRegion *redraw_clip;
+   gboolean has_accumulated_redraw_clip;
+@@ -109,6 +111,44 @@ typedef struct _ClutterStageViewPrivate
+ 
+ G_DEFINE_TYPE_WITH_PRIVATE (ClutterStageView, clutter_stage_view, G_TYPE_OBJECT)
+ 
++void
++clutter_stage_view_inc_capture_exclusion (ClutterStageView *view)
++{
++  ClutterStageViewPrivate *priv =
++    clutter_stage_view_get_instance_private (view);
++
++  priv->n_capture_exclusions++;
++}
++
++void
++clutter_stage_view_dec_capture_exclusion (ClutterStageView *view)
++{
++  ClutterStageViewPrivate *priv =
++    clutter_stage_view_get_instance_private (view);
++
++  g_return_if_fail (priv->n_capture_exclusions > 0);
++
++  priv->n_capture_exclusions--;
++}
++
++/**
++ * clutter_stage_view_has_capture_exclusions:
++ * @view: a #ClutterStageView
++ *
++ * Whether any actor on @view is excluded from screen captures, i.e. whether
++ * capturing this view requires redrawing it with screen capture semantics.
++ *
++ * Returns: %TRUE if @view contains actors excluded from screen captures
++ */
++gboolean
++clutter_stage_view_has_capture_exclusions (ClutterStageView *view)
++{
++  ClutterStageViewPrivate *priv =
++    clutter_stage_view_get_instance_private (view);
++
++  return priv->n_capture_exclusions > 0;
++}
++
+ void
+ clutter_stage_view_destroy (ClutterStageView *view)
+ {
+diff --git a/clutter/clutter/clutter-stage-view.h b/clutter/clutter/clutter-stage-view.h
+index 9c52f5a..af0beb4 100644
+--- a/clutter/clutter/clutter-stage-view.h
++++ b/clutter/clutter/clutter-stage-view.h
+@@ -68,6 +68,9 @@ void clutter_stage_view_get_offscreen_transformation_matrix (ClutterStageView  *
+ CLUTTER_EXPORT
+ ClutterFrameClock * clutter_stage_view_get_frame_clock (ClutterStageView *view);
+ 
++CLUTTER_EXPORT
++gboolean clutter_stage_view_has_capture_exclusions (ClutterStageView *view);
++
+ CLUTTER_EXPORT
+ CoglScanout * clutter_stage_view_peek_scanout (ClutterStageView *view);
+ 
+diff --git a/clutter/clutter/clutter-stage.c b/clutter/clutter/clutter-stage.c
+index 4b63077..bdb207e 100644
+--- a/clutter/clutter/clutter-stage.c
++++ b/clutter/clutter/clutter-stage.c
+@@ -2672,7 +2672,8 @@ clutter_stage_paint_to_framebuffer (ClutterStage       *stage,
+  * @stride: stride of the image surface
+  * @format: the pixel format
+  * @color_state: (nullable): the #ClutterColorState
+- * @paint_flags: the #ClutterPaintFlag
++ * @paint_flags: the #ClutterPaintFlag, including
++ *   %CLUTTER_PAINT_FLAG_SCREEN_CAPTURE for screen captures
+  * @error: the error
+  *
+  * Take a snapshot of the stage to a provided buffer.
+@@ -2750,7 +2751,8 @@ clutter_stage_paint_to_buffer (ClutterStage        *stage,
+  * @rect: a rectangle
+  * @scale: the scale
+  * @color_state: (nullable): the #ClutterColorState
+- * @paint_flags: the #ClutterPaintFlag
++ * @paint_flags: the #ClutterPaintFlag, including
++ *   %CLUTTER_PAINT_FLAG_SCREEN_CAPTURE for screen captures
+  * @error: the error
+  *
+  * Take a snapshot of the stage to a #ClutterContent.
+diff --git a/data/dbus-interfaces/org.gnome.Mutter.ScreenCast.xml b/data/dbus-interfaces/org.gnome.Mutter.ScreenCast.xml
+index cf12349..774f1a2 100644
+--- a/data/dbus-interfaces/org.gnome.Mutter.ScreenCast.xml
++++ b/data/dbus-interfaces/org.gnome.Mutter.ScreenCast.xml
+@@ -83,6 +83,13 @@
+         * "is-recording" (b): Whether this is a screen recording. May be
+                               be used for choosing appropriate visual feedback.
+                               Default: false. Available since API version 4.
++        * "is-screen-capture" (b): Whether this is a screen capture, i.e.
++                                   windows with the capture-exclusion hint are
++                                   left out of it. Streams that are actual
++                                   output, e.g. a headless remote desktop
++                                   monitor, must set this to false.
++                                   Default: true. Backported to 50.1;
++                                   not reflected in the API version.
+ 
+         Available cursor mode values:
+ 
+@@ -112,6 +119,13 @@
+         * "is-recording" (b): Whether this is a screen recording. May be
+                               be used for choosing panel icon.
+                               Default: false. Available since API version 4.
++        * "is-screen-capture" (b): Whether this is a screen capture, i.e.
++                                   windows with the capture-exclusion hint are
++                                   left out of it. Streams that are actual
++                                   output, e.g. a headless remote desktop
++                                   monitor, must set this to false.
++                                   Default: true. Backported to 50.1;
++                                   not reflected in the API version.
+ 
+     -->
+     <method name="RecordWindow">
+@@ -139,6 +153,13 @@
+         * "is-recording" (b): Whether this is a screen recording. May be
+                               be used for choosing panel icon.
+                               Default: false. Available since API version 4.
++        * "is-screen-capture" (b): Whether this is a screen capture, i.e.
++                                   windows with the capture-exclusion hint are
++                                   left out of it. Streams that are actual
++                                   output, e.g. a headless remote desktop
++                                   monitor, must set this to false.
++                                   Default: true. Backported to 50.1;
++                                   not reflected in the API version.
+ 
+         Available cursor mode values:
+ 
+@@ -172,6 +193,12 @@
+                              interpreted as if the screen is shared, but more
+                              transparently as if it was a real monitor.
+                              Available since API version 3. Default: FALSE.
++        * "is-screen-capture" (b): Whether this is a screen capture, i.e.
++                                   windows with the capture-exclusion hint are
++                                   left out of it. Streams that are actual
++                                   output must set this to false.
++                                   Default: the negation of "is-platform".
++                                   Backported to 50.1; not reflected in the API version.
+         * "modes" (aa{sv}): List of modes to use. If set, the PipeWire stream
+                             becomes non-resizable, and size is controlled by
+                             the compositor as if it was a regular monitor.
+diff --git a/src/backends/meta-screen-cast-area-stream-src.c b/src/backends/meta-screen-cast-area-stream-src.c
+index 5502251..45c3066 100644
+--- a/src/backends/meta-screen-cast-area-stream-src.c
++++ b/src/backends/meta-screen-cast-area-stream-src.c
+@@ -476,16 +476,7 @@ meta_screen_cast_area_stream_src_record_to_buffer (MetaScreenCastStreamSrc   *sr
+   area = meta_screen_cast_area_stream_get_area (area_stream);
+   scale = meta_screen_cast_area_stream_get_scale (area_stream);
+ 
+-  switch (meta_screen_cast_stream_get_cursor_mode (stream))
+-    {
+-    case META_SCREEN_CAST_CURSOR_MODE_METADATA:
+-    case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
+-      paint_flags |= CLUTTER_PAINT_FLAG_NO_CURSORS;
+-      break;
+-    case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-      paint_flags |= CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+-      break;
+-    }
++  paint_flags |= meta_screen_cast_stream_get_paint_flags (stream);
+ 
+   if (!clutter_stage_paint_to_buffer (stage, area, scale,
+                                       data,
+@@ -519,16 +510,7 @@ meta_screen_cast_area_stream_src_record_to_framebuffer (MetaScreenCastStreamSrc
+   area = meta_screen_cast_area_stream_get_area (area_stream);
+   scale = meta_screen_cast_area_stream_get_scale (area_stream);
+ 
+-  switch (meta_screen_cast_stream_get_cursor_mode (stream))
+-    {
+-    case META_SCREEN_CAST_CURSOR_MODE_METADATA:
+-    case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
+-      paint_flags |= CLUTTER_PAINT_FLAG_NO_CURSORS;
+-      break;
+-    case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-      paint_flags |= CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+-      break;
+-    }
++  paint_flags |= meta_screen_cast_stream_get_paint_flags (stream);
+   clutter_stage_paint_to_framebuffer (stage, framebuffer,
+                                       area, scale,
+                                       NULL,
+diff --git a/src/backends/meta-screen-cast-monitor-stream-src.c b/src/backends/meta-screen-cast-monitor-stream-src.c
+index eea0fd1..6eca692 100644
+--- a/src/backends/meta-screen-cast-monitor-stream-src.c
++++ b/src/backends/meta-screen-cast-monitor-stream-src.c
+@@ -591,16 +591,7 @@ meta_screen_cast_monitor_stream_src_record_to_buffer (MetaScreenCastStreamSrc
+   else
+     scale = 1.0;
+ 
+-  switch (meta_screen_cast_stream_get_cursor_mode (stream))
+-    {
+-    case META_SCREEN_CAST_CURSOR_MODE_METADATA:
+-    case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
+-      paint_flags |= CLUTTER_PAINT_FLAG_NO_CURSORS;
+-      break;
+-    case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-      paint_flags |= CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+-      break;
+-    }
++  paint_flags |= meta_screen_cast_stream_get_paint_flags (stream);
+ 
+   color_state = meta_screen_cast_stream_src_get_color_state (src);
+ 
+@@ -735,6 +726,11 @@ meta_screen_cast_monitor_stream_src_record_to_framebuffer (MetaScreenCastStreamS
+   g_assert (renderer_view != NULL);
+ 
+   view = CLUTTER_STAGE_VIEW (renderer_view);
++
++  if (meta_screen_cast_stream_is_screen_capture (stream) &&
++      clutter_stage_view_has_capture_exclusions (view))
++    goto stage_paint;
++
+   clutter_stage_view_get_layout (view, &view_layout);
+ 
+   view_color_state = clutter_stage_view_get_color_state (view);
+@@ -815,17 +811,7 @@ stage_paint:
+       ClutterColorState *blending_color_state;
+       gboolean force_linear;
+ 
+-      switch (meta_screen_cast_stream_get_cursor_mode (stream))
+-        {
+-        case META_SCREEN_CAST_CURSOR_MODE_METADATA:
+-        case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
+-          paint_flags |= CLUTTER_PAINT_FLAG_NO_CURSORS;
+-          break;
+-
+-        case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-          paint_flags |= CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+-          break;
+-        }
++      paint_flags |= meta_screen_cast_stream_get_paint_flags (stream);
+ 
+       force_linear = meta_debug_control_is_linear_blending_forced (debug_control);
+ 
+diff --git a/src/backends/meta-screen-cast-session.c b/src/backends/meta-screen-cast-session.c
+index 3ab9662..00656a8 100644
+--- a/src/backends/meta-screen-cast-session.c
++++ b/src/backends/meta-screen-cast-session.c
+@@ -450,6 +450,7 @@ handle_record_monitor (MetaDBusScreenCastSession *skeleton,
+   MetaMonitor *monitor;
+   MetaScreenCastCursorMode cursor_mode;
+   gboolean is_recording;
++  gboolean is_screen_capture;
+   MetaScreenCastFlag flags;
+   ClutterStage *stage;
+   GError *error = NULL;
+@@ -502,9 +503,15 @@ handle_record_monitor (MetaDBusScreenCastSession *skeleton,
+ 
+   stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+ 
++  if (!g_variant_lookup (properties_variant, "is-screen-capture", "b",
++                         &is_screen_capture))
++    is_screen_capture = TRUE;
++
+   flags = META_SCREEN_CAST_FLAG_NONE;
+   if (is_recording)
+     flags |= META_SCREEN_CAST_FLAG_IS_RECORDING;
++  if (is_screen_capture)
++    flags |= META_SCREEN_CAST_FLAG_IS_SCREEN_CAPTURE;
+ 
+   monitor_stream = meta_screen_cast_monitor_stream_new (session,
+                                                         connection,
+@@ -550,6 +557,7 @@ handle_record_window (MetaDBusScreenCastSession *skeleton,
+   MetaWindow *window;
+   MetaScreenCastCursorMode cursor_mode;
+   gboolean is_recording;
++  gboolean is_screen_capture;
+   MetaScreenCastFlag flags;
+   GError *error = NULL;
+   GVariant *window_id_variant = NULL;
+@@ -611,9 +619,15 @@ handle_record_window (MetaDBusScreenCastSession *skeleton,
+   interface_skeleton = G_DBUS_INTERFACE_SKELETON (skeleton);
+   connection = g_dbus_interface_skeleton_get_connection (interface_skeleton);
+ 
++  if (!g_variant_lookup (properties_variant, "is-screen-capture", "b",
++                         &is_screen_capture))
++    is_screen_capture = TRUE;
++
+   flags = META_SCREEN_CAST_FLAG_NONE;
+   if (is_recording)
+     flags |= META_SCREEN_CAST_FLAG_IS_RECORDING;
++  if (is_screen_capture)
++    flags |= META_SCREEN_CAST_FLAG_IS_SCREEN_CAPTURE;
+ 
+   window_stream = meta_screen_cast_window_stream_new (session,
+                                                       connection,
+@@ -659,6 +673,7 @@ handle_record_area (MetaDBusScreenCastSession *skeleton,
+   ClutterStage *stage;
+   MetaScreenCastCursorMode cursor_mode;
+   gboolean is_recording;
++  gboolean is_screen_capture;
+   MetaScreenCastFlag flags;
+   g_autoptr (GError) error = NULL;
+   MtkRectangle rect;
+@@ -697,9 +712,15 @@ handle_record_area (MetaDBusScreenCastSession *skeleton,
+   backend = meta_dbus_session_manager_get_backend (session->session_manager);
+   stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+ 
++  if (!g_variant_lookup (properties_variant, "is-screen-capture", "b",
++                         &is_screen_capture))
++    is_screen_capture = TRUE;
++
+   flags = META_SCREEN_CAST_FLAG_NONE;
+   if (is_recording)
+     flags |= META_SCREEN_CAST_FLAG_IS_RECORDING;
++  if (is_screen_capture)
++    flags |= META_SCREEN_CAST_FLAG_IS_SCREEN_CAPTURE;
+ 
+   rect = (MtkRectangle) {
+     .x = x,
+@@ -818,6 +839,7 @@ handle_record_virtual (MetaDBusScreenCastSession *skeleton,
+   GDBusConnection *connection;
+   MetaScreenCastCursorMode cursor_mode;
+   gboolean is_platform;
++  gboolean is_screen_capture;
+   g_autoptr (GVariant) modes_variant = NULL;
+   g_autolist (MetaVirtualModeInfo) mode_infos = NULL;
+   MetaScreenCastFlag flags;
+@@ -871,9 +893,15 @@ handle_record_virtual (MetaDBusScreenCastSession *skeleton,
+   interface_skeleton = G_DBUS_INTERFACE_SKELETON (skeleton);
+   connection = g_dbus_interface_skeleton_get_connection (interface_skeleton);
+ 
++  if (!g_variant_lookup (properties_variant, "is-screen-capture", "b",
++                         &is_screen_capture))
++    is_screen_capture = !is_platform;
++
+   flags = META_SCREEN_CAST_FLAG_NONE;
+   if (is_platform)
+     flags |= META_SCREEN_CAST_FLAG_IS_PLATFORM;
++  if (is_screen_capture)
++    flags |= META_SCREEN_CAST_FLAG_IS_SCREEN_CAPTURE;
+ 
+   virtual_stream = meta_screen_cast_virtual_stream_new (session,
+                                                         connection,
+diff --git a/src/backends/meta-screen-cast-stream.c b/src/backends/meta-screen-cast-stream.c
+index c24dc9b..b613e3f 100644
+--- a/src/backends/meta-screen-cast-stream.c
++++ b/src/backends/meta-screen-cast-stream.c
+@@ -226,6 +226,57 @@ meta_screen_cast_stream_get_flags (MetaScreenCastStream *stream)
+   return priv->flags;
+ }
+ 
++/**
++ * meta_screen_cast_stream_get_paint_flags:
++ * @stream: a #MetaScreenCastStream
++ *
++ * Computes the paint flags for painting @stream based on its cursor mode
++ * and whether @stream is a screen capture. Capture exclusion is only
++ * honored in screen captures.
++ *
++ * Returns: the #ClutterPaintFlag values to use when painting the capture
++ */
++ClutterPaintFlag
++meta_screen_cast_stream_get_paint_flags (MetaScreenCastStream *stream)
++{
++  ClutterPaintFlag paint_flags;
++
++  switch (meta_screen_cast_stream_get_cursor_mode (stream))
++    {
++    case META_SCREEN_CAST_CURSOR_MODE_METADATA:
++    case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
++      paint_flags = CLUTTER_PAINT_FLAG_NO_CURSORS;
++      break;
++    case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
++      paint_flags = CLUTTER_PAINT_FLAG_FORCE_CURSORS;
++      break;
++    default:
++      paint_flags = CLUTTER_PAINT_FLAG_NONE;
++      break;
++    }
++
++  if (meta_screen_cast_stream_is_screen_capture (stream))
++    paint_flags |= CLUTTER_PAINT_FLAG_SCREEN_CAPTURE;
++
++  return paint_flags;
++}
++
++/**
++ * meta_screen_cast_stream_is_screen_capture:
++ * @stream: a #MetaScreenCastStream
++ *
++ * Whether @stream is a screen capture, i.e. its content honors the per-window
++ * capture exclusion hint, as opposed to being used as actual output.
++ *
++ * Returns: %TRUE if @stream is a screen capture
++ */
++gboolean
++meta_screen_cast_stream_is_screen_capture (MetaScreenCastStream *stream)
++{
++  return !!(meta_screen_cast_stream_get_flags (stream) &
++            META_SCREEN_CAST_FLAG_IS_SCREEN_CAPTURE);
++}
++
+ const char *
+ meta_screen_cast_stream_get_mapping_id (MetaScreenCastStream *stream)
+ {
+diff --git a/src/backends/meta-screen-cast-stream.h b/src/backends/meta-screen-cast-stream.h
+index 59a0bed..69b2035 100644
+--- a/src/backends/meta-screen-cast-stream.h
++++ b/src/backends/meta-screen-cast-stream.h
+@@ -68,6 +68,10 @@ MetaScreenCastCursorMode meta_screen_cast_stream_get_cursor_mode (MetaScreenCast
+ 
+ MetaScreenCastFlag meta_screen_cast_stream_get_flags (MetaScreenCastStream *stream);
+ 
++ClutterPaintFlag meta_screen_cast_stream_get_paint_flags (MetaScreenCastStream *stream);
++
++gboolean meta_screen_cast_stream_is_screen_capture (MetaScreenCastStream *stream);
++
+ const char * meta_screen_cast_stream_get_mapping_id (MetaScreenCastStream *stream);
+ 
+ gboolean meta_screen_cast_stream_is_configured (MetaScreenCastStream *stream);
+diff --git a/src/backends/meta-screen-cast-virtual-stream-src.c b/src/backends/meta-screen-cast-virtual-stream-src.c
+index 4d70801..a068a1a 100644
+--- a/src/backends/meta-screen-cast-virtual-stream-src.c
++++ b/src/backends/meta-screen-cast-virtual-stream-src.c
+@@ -433,16 +433,7 @@ meta_screen_cast_virtual_stream_src_record_to_buffer (MetaScreenCastStreamSrc
+   clutter_stage_view_get_layout (view, &view_rect);
+ 
+   paint_flags = CLUTTER_PAINT_FLAG_CLEAR;
+-  switch (meta_screen_cast_stream_get_cursor_mode (stream))
+-    {
+-    case META_SCREEN_CAST_CURSOR_MODE_METADATA:
+-    case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
+-      paint_flags |= CLUTTER_PAINT_FLAG_NO_CURSORS;
+-      break;
+-    case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-      paint_flags |= CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+-      break;
+-    }
++  paint_flags |= meta_screen_cast_stream_get_paint_flags (stream);
+ 
+   if (!clutter_stage_paint_to_buffer (stage_from_src (src),
+                                       &view_rect,
+@@ -464,10 +455,28 @@ meta_screen_cast_virtual_stream_src_record_to_framebuffer (MetaScreenCastStreamS
+                                                            CoglFramebuffer           *framebuffer,
+                                                            GError                   **error)
+ {
++  MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   ClutterStageView *view;
+   CoglFramebuffer *view_framebuffer;
+ 
+   view = view_from_src (src);
++
++  if (meta_screen_cast_stream_is_screen_capture (stream) &&
++      clutter_stage_view_has_capture_exclusions (view))
++    {
++      MtkRectangle view_rect;
++
++      clutter_stage_view_get_layout (view, &view_rect);
++      clutter_stage_paint_to_framebuffer (stage_from_src (src), framebuffer,
++                                          &view_rect,
++                                          clutter_stage_view_get_scale (view),
++                                          NULL,
++                                          CLUTTER_PAINT_FLAG_CLEAR |
++                                          meta_screen_cast_stream_get_paint_flags (stream));
++      cogl_framebuffer_flush (framebuffer);
++      return TRUE;
++    }
++
+   view_framebuffer = clutter_stage_view_get_framebuffer (view);
+   if (!cogl_framebuffer_blit (view_framebuffer,
+                               framebuffer,
+diff --git a/src/backends/meta-screen-cast-window-stream-src.c b/src/backends/meta-screen-cast-window-stream-src.c
+index ff5aee9..4f16fdb 100644
+--- a/src/backends/meta-screen-cast-window-stream-src.c
++++ b/src/backends/meta-screen-cast-window-stream-src.c
+@@ -333,10 +333,11 @@ capture_into (MetaScreenCastWindowStreamSrc *window_src,
+     .height = height,
+   };
+ 
++  stream = meta_screen_cast_stream_src_get_stream (src);
+   meta_screen_cast_window_capture_into (window_src->screen_cast_window,
+-                                        &stream_rect, data);
++                                        &stream_rect, data,
++                                        meta_screen_cast_stream_get_paint_flags (stream));
+ 
+-  stream = meta_screen_cast_stream_src_get_stream (src);
+   switch (meta_screen_cast_stream_get_cursor_mode (stream))
+     {
+     case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+@@ -658,16 +659,17 @@ meta_screen_cast_window_stream_src_record_to_framebuffer (MetaScreenCastStreamSr
+   stream_rect.width = cogl_framebuffer_get_width (framebuffer);
+   stream_rect.height = cogl_framebuffer_get_height (framebuffer);
+ 
++  stream = meta_screen_cast_stream_src_get_stream (src);
+   if (!meta_screen_cast_window_blit_to_framebuffer (window_src->screen_cast_window,
+                                                     &stream_rect,
+-                                                    framebuffer))
++                                                    framebuffer,
++                                                    meta_screen_cast_stream_get_paint_flags (stream)))
+     {
+       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "Failed to blit window content to framebuffer");
+       return FALSE;
+     }
+ 
+-  stream = meta_screen_cast_stream_src_get_stream (src);
+   switch (meta_screen_cast_stream_get_cursor_mode (stream))
+     {
+     case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+diff --git a/src/backends/meta-screen-cast-window.c b/src/backends/meta-screen-cast-window.c
+index 2639292..6f9dfe6 100644
+--- a/src/backends/meta-screen-cast-window.c
++++ b/src/backends/meta-screen-cast-window.c
+@@ -69,22 +69,26 @@ meta_screen_cast_window_transform_cursor_position (MetaScreenCastWindow *screen_
+ void
+ meta_screen_cast_window_capture_into (MetaScreenCastWindow *screen_cast_window,
+                                       MtkRectangle         *bounds,
+-                                      uint8_t              *data)
++                                      uint8_t              *data,
++                                      ClutterPaintFlag      paint_flags)
+ {
+   META_SCREEN_CAST_WINDOW_GET_IFACE (screen_cast_window)->capture_into (screen_cast_window,
+                                                                         bounds,
+-                                                                        data);
++                                                                        data,
++                                                                        paint_flags);
+ }
+ 
+ gboolean
+ meta_screen_cast_window_blit_to_framebuffer (MetaScreenCastWindow *screen_cast_window,
+                                              MtkRectangle         *bounds,
+-                                             CoglFramebuffer      *framebuffer)
++                                             CoglFramebuffer      *framebuffer,
++                                             ClutterPaintFlag      paint_flags)
+ {
+   MetaScreenCastWindowInterface *iface =
+     META_SCREEN_CAST_WINDOW_GET_IFACE (screen_cast_window);
+ 
+-  return iface->blit_to_framebuffer (screen_cast_window, bounds, framebuffer);
++  return iface->blit_to_framebuffer (screen_cast_window, bounds, framebuffer,
++                                     paint_flags);
+ }
+ 
+ gboolean
+diff --git a/src/backends/meta-screen-cast-window.h b/src/backends/meta-screen-cast-window.h
+index 5fcd16f..b813cff 100644
+--- a/src/backends/meta-screen-cast-window.h
++++ b/src/backends/meta-screen-cast-window.h
+@@ -22,11 +22,13 @@
+ #include <glib-object.h>
+ 
+ #include "clutter/clutter.h"
++#include "core/util-private.h"
+ #include "meta/boxes.h"
+ 
+ G_BEGIN_DECLS
+ 
+ #define META_TYPE_SCREEN_CAST_WINDOW (meta_screen_cast_window_get_type ())
++META_EXPORT_TEST
+ G_DECLARE_INTERFACE (MetaScreenCastWindow, meta_screen_cast_window,
+                      META, SCREEN_CAST_WINDOW, GObject)
+ 
+@@ -51,11 +53,13 @@ struct _MetaScreenCastWindowInterface
+ 
+   void (*capture_into) (MetaScreenCastWindow *screen_cast_window,
+                         MtkRectangle         *bounds,
+-                        uint8_t              *data);
++                        uint8_t              *data,
++                        ClutterPaintFlag      paint_flags);
+ 
+   gboolean (*blit_to_framebuffer) (MetaScreenCastWindow *screen_cast_window,
+                                    MtkRectangle         *bounds,
+-                                   CoglFramebuffer      *framebuffer);
++                                   CoglFramebuffer      *framebuffer,
++                                   ClutterPaintFlag      paint_flags);
+ 
+   gboolean (*has_damage) (MetaScreenCastWindow *screen_cast_window);
+ 
+@@ -78,13 +82,17 @@ gboolean meta_screen_cast_window_transform_cursor_position (MetaScreenCastWindow
+                                                             graphene_point_t     *out_relative_cursor_position,
+                                                             float                *out_view_scale);
+ 
++META_EXPORT_TEST
+ void meta_screen_cast_window_capture_into (MetaScreenCastWindow *screen_cast_window,
+                                            MtkRectangle         *bounds,
+-                                           uint8_t              *data);
++                                           uint8_t              *data,
++                                           ClutterPaintFlag      paint_flags);
+ 
++META_EXPORT_TEST
+ gboolean meta_screen_cast_window_blit_to_framebuffer (MetaScreenCastWindow *screen_cast_window,
+                                                       MtkRectangle         *bounds,
+-                                                      CoglFramebuffer      *framebuffer);
++                                                      CoglFramebuffer      *framebuffer,
++                                                      ClutterPaintFlag      paint_flags);
+ 
+ gboolean meta_screen_cast_window_has_damage (MetaScreenCastWindow *screen_cast_window);
+ 
+diff --git a/src/backends/meta-screen-cast.h b/src/backends/meta-screen-cast.h
+index aa5aa0d..fe938cd 100644
+--- a/src/backends/meta-screen-cast.h
++++ b/src/backends/meta-screen-cast.h
+@@ -40,6 +40,7 @@ typedef enum _MetaScreenCastFlag
+   META_SCREEN_CAST_FLAG_NONE = 0,
+   META_SCREEN_CAST_FLAG_IS_RECORDING = 1 << 0,
+   META_SCREEN_CAST_FLAG_IS_PLATFORM = 1 << 1,
++  META_SCREEN_CAST_FLAG_IS_SCREEN_CAPTURE = 1 << 2,
+ } MetaScreenCastFlag;
+ 
+ #define META_TYPE_SCREEN_CAST (meta_screen_cast_get_type ())
+diff --git a/src/compositor/compositor.c b/src/compositor/compositor.c
+index 4065c51..09fa036 100644
+--- a/src/compositor/compositor.c
++++ b/src/compositor/compositor.c
+@@ -927,15 +927,18 @@ meta_compositor_real_before_paint (MetaCompositor     *compositor,
+   };
+ 
+   unobscured_region = mtk_region_create_rectangle (&stage_rect);
+-  meta_cullable_cull_unobscured (META_CULLABLE (priv->window_group), unobscured_region);
++  meta_cullable_cull_unobscured (META_CULLABLE (priv->window_group),
++                                 unobscured_region, NULL);
+   mtk_region_unref (unobscured_region);
+ 
+   unobscured_region = mtk_region_create_rectangle (&stage_rect);
+-  meta_cullable_cull_unobscured (META_CULLABLE (priv->top_window_group), unobscured_region);
++  meta_cullable_cull_unobscured (META_CULLABLE (priv->top_window_group),
++                                 unobscured_region, NULL);
+   mtk_region_unref (unobscured_region);
+ 
+   unobscured_region = mtk_region_create_rectangle (&stage_rect);
+-  meta_cullable_cull_unobscured (META_CULLABLE (priv->feedback_group), unobscured_region);
++  meta_cullable_cull_unobscured (META_CULLABLE (priv->feedback_group),
++                                 unobscured_region, NULL);
+   mtk_region_unref (unobscured_region);
+ 
+   stage_view = meta_compositor_view_get_stage_view (compositor_view);
+diff --git a/src/compositor/meta-background-actor.c b/src/compositor/meta-background-actor.c
+index cf3d6a0..3c58487 100644
+--- a/src/compositor/meta-background-actor.c
++++ b/src/compositor/meta-background-actor.c
+@@ -189,8 +189,9 @@ meta_background_actor_new (MetaDisplay *display,
+ }
+ 
+ static void
+-meta_background_actor_cull_unobscured (MetaCullable *cullable,
+-                                       MtkRegion    *unobscured_region)
++meta_background_actor_cull_unobscured (MetaCullable        *cullable,
++                                       MtkRegion           *unobscured_region,
++                                       ClutterPaintContext *paint_context)
+ {
+   MetaBackgroundActor *self = META_BACKGROUND_ACTOR (cullable);
+ 
+@@ -201,8 +202,9 @@ meta_background_actor_cull_unobscured (MetaCullable *cullable,
+ }
+ 
+ static void
+-meta_background_actor_cull_redraw_clip (MetaCullable *cullable,
+-                                        MtkRegion    *clip_region)
++meta_background_actor_cull_redraw_clip (MetaCullable        *cullable,
++                                        MtkRegion           *clip_region,
++                                        ClutterPaintContext *paint_context)
+ {
+   MetaBackgroundActor *self = META_BACKGROUND_ACTOR (cullable);
+ 
+diff --git a/src/compositor/meta-background-group.c b/src/compositor/meta-background-group.c
+index 66606d0..02bb0ca 100644
+--- a/src/compositor/meta-background-group.c
++++ b/src/compositor/meta-background-group.c
+@@ -30,17 +30,21 @@ meta_background_group_class_init (MetaBackgroundGroupClass *klass)
+ }
+ 
+ static void
+-meta_background_group_cull_unobscured (MetaCullable *cullable,
+-                                       MtkRegion    *unobscured_region)
++meta_background_group_cull_unobscured (MetaCullable        *cullable,
++                                       MtkRegion           *unobscured_region,
++                                       ClutterPaintContext *paint_context)
+ {
+-  meta_cullable_cull_unobscured_children (cullable, unobscured_region);
++  meta_cullable_cull_unobscured_children (cullable, unobscured_region,
++                                          paint_context);
+ }
+ 
+ static void
+-meta_background_group_cull_redraw_clip (MetaCullable *cullable,
+-                                        MtkRegion    *clip_region)
++meta_background_group_cull_redraw_clip (MetaCullable        *cullable,
++                                        MtkRegion           *clip_region,
++                                        ClutterPaintContext *paint_context)
+ {
+-  meta_cullable_cull_redraw_clip_children (cullable, clip_region);
++  meta_cullable_cull_redraw_clip_children (cullable, clip_region,
++                                           paint_context);
+ }
+ 
+ static void
+@@ -60,9 +64,9 @@ meta_background_group_new (void)
+ {
+   MetaBackgroundGroup *background_group;
+ 
+-  background_group = g_object_new (META_TYPE_BACKGROUND_GROUP,
+-                                   "accessible-name", "Background group",
+-                                   NULL);
++  background_group = g_object_new (META_TYPE_BACKGROUND_GROUP,
++                                   "accessible-name", "Background group",
++                                   NULL);
+ 
+   return CLUTTER_ACTOR (background_group);
+ }
+diff --git a/src/compositor/meta-cullable.c b/src/compositor/meta-cullable.c
+index 6e55809..db33b42 100644
+--- a/src/compositor/meta-cullable.c
++++ b/src/compositor/meta-cullable.c
+@@ -74,13 +74,15 @@ region_apply_transform_expand_maybe_ref (MtkRegion         *region,
+  * so that actors underneath know not to draw there as well.
+  */
+ 
+-typedef void (* ChildCullMethod) (MetaCullable *cullable,
+-                                  MtkRegion    *region);
++typedef void (* ChildCullMethod) (MetaCullable        *cullable,
++                                  MtkRegion           *region,
++                                  ClutterPaintContext *paint_context);
+ 
+ static void
+-cull_out_children_common (MetaCullable    *cullable,
+-                          MtkRegion       *region,
+-                          ChildCullMethod  method)
++cull_out_children_common (MetaCullable         *cullable,
++                          MtkRegion            *region,
++                          ChildCullMethod       method,
++                          ClutterPaintContext  *paint_context)
+ {
+   ClutterActor *actor = CLUTTER_ACTOR (cullable);
+   ClutterActor *child;
+@@ -129,7 +131,7 @@ cull_out_children_common (MetaCullable    *cullable,
+           if (graphene_matrix_is_identity (&actor_transform))
+             {
+               /* No transformation needed, simply pass through to child */
+-              method (META_CULLABLE (child), region);
++              method (META_CULLABLE (child), region, paint_context);
+               continue;
+             }
+ 
+@@ -137,7 +139,7 @@ cull_out_children_common (MetaCullable    *cullable,
+                                         &inverted_actor_transform) ||
+               !graphene_matrix_is_2d (&actor_transform))
+             {
+-              method (META_CULLABLE (child), NULL);
++              method (META_CULLABLE (child), NULL, paint_context);
+               continue;
+             }
+ 
+@@ -147,7 +149,7 @@ cull_out_children_common (MetaCullable    *cullable,
+ 
+           g_assert (actor_region);
+ 
+-          method (META_CULLABLE (child), actor_region);
++          method (META_CULLABLE (child), actor_region, paint_context);
+ 
+           reduced_region =
+             region_apply_transform_expand_maybe_ref (actor_region,
+@@ -159,7 +161,7 @@ cull_out_children_common (MetaCullable    *cullable,
+         }
+       else
+         {
+-          method (META_CULLABLE (child), NULL);
++          method (META_CULLABLE (child), NULL, paint_context);
+         }
+     }
+ }
+@@ -175,12 +177,14 @@ cull_out_children_common (MetaCullable    *cullable,
+  * See #MetaCullable and meta_cullable_cull_unobscured() for more details.
+  */
+ void
+-meta_cullable_cull_unobscured_children (MetaCullable *cullable,
+-                                        MtkRegion    *unobscured_region)
++meta_cullable_cull_unobscured_children (MetaCullable        *cullable,
++                                        MtkRegion           *unobscured_region,
++                                        ClutterPaintContext *paint_context)
+ {
+   cull_out_children_common (cullable,
+                             unobscured_region,
+-                            meta_cullable_cull_unobscured);
++                            meta_cullable_cull_unobscured,
++                            paint_context);
+ }
+ 
+ /**
+@@ -194,12 +198,14 @@ meta_cullable_cull_unobscured_children (MetaCullable *cullable,
+  * See #MetaCullable and meta_cullable_cull_redraw_clip() for more details.
+  */
+ void
+-meta_cullable_cull_redraw_clip_children (MetaCullable *cullable,
+-                                         MtkRegion    *clip_region)
++meta_cullable_cull_redraw_clip_children (MetaCullable        *cullable,
++                                         MtkRegion           *clip_region,
++                                         ClutterPaintContext *paint_context)
+ {
+   cull_out_children_common (cullable,
+                             clip_region,
+-                            meta_cullable_cull_redraw_clip);
++                            meta_cullable_cull_redraw_clip,
++                            paint_context);
+ }
+ 
+ static void
+@@ -224,10 +230,13 @@ meta_cullable_default_init (MetaCullableInterface *iface)
+  * helper method to do a simple cull across all their children.
+  */
+ void
+-meta_cullable_cull_unobscured (MetaCullable *cullable,
+-                               MtkRegion    *unobscured_region)
++meta_cullable_cull_unobscured (MetaCullable        *cullable,
++                               MtkRegion           *unobscured_region,
++                               ClutterPaintContext *paint_context)
+ {
+-  META_CULLABLE_GET_IFACE (cullable)->cull_unobscured (cullable, unobscured_region);
++  META_CULLABLE_GET_IFACE (cullable)->cull_unobscured (cullable,
++                                                       unobscured_region,
++                                                       paint_context);
+ }
+ 
+ /**
+@@ -248,8 +257,11 @@ meta_cullable_cull_unobscured (MetaCullable *cullable,
+  * helper method to do a simple cull across all their children.
+  */
+ void
+-meta_cullable_cull_redraw_clip (MetaCullable *cullable,
+-                                MtkRegion    *clip_region)
++meta_cullable_cull_redraw_clip (MetaCullable        *cullable,
++                                MtkRegion           *clip_region,
++                                ClutterPaintContext *paint_context)
+ {
+-  META_CULLABLE_GET_IFACE (cullable)->cull_redraw_clip (cullable, clip_region);
++  META_CULLABLE_GET_IFACE (cullable)->cull_redraw_clip (cullable,
++                                                        clip_region,
++                                                        paint_context);
+ }
+diff --git a/src/compositor/meta-cullable.h b/src/compositor/meta-cullable.h
+index bb3c9fc..bfb8dde 100644
+--- a/src/compositor/meta-cullable.h
++++ b/src/compositor/meta-cullable.h
+@@ -35,21 +35,27 @@ struct _MetaCullableInterface
+ {
+   GTypeInterface g_iface;
+ 
+-  void (* cull_unobscured) (MetaCullable *cullable,
+-                            MtkRegion    *unobscured_region);
+-  void (* cull_redraw_clip) (MetaCullable *cullable,
+-                             MtkRegion    *clip_region);
++  void (* cull_unobscured) (MetaCullable        *cullable,
++                            MtkRegion           *unobscured_region,
++                            ClutterPaintContext *paint_context);
++  void (* cull_redraw_clip) (MetaCullable        *cullable,
++                             MtkRegion           *clip_region,
++                             ClutterPaintContext *paint_context);
+ };
+ 
+-void meta_cullable_cull_unobscured (MetaCullable *cullable,
+-                                    MtkRegion    *unobscured_region);
+-void meta_cullable_cull_redraw_clip (MetaCullable *cullable,
+-                                     MtkRegion    *clip_region);
++void meta_cullable_cull_unobscured (MetaCullable        *cullable,
++                                    MtkRegion           *unobscured_region,
++                                    ClutterPaintContext *paint_context);
++void meta_cullable_cull_redraw_clip (MetaCullable        *cullable,
++                                     MtkRegion           *clip_region,
++                                     ClutterPaintContext *paint_context);
+ 
+ /* Utility methods for implementations */
+-void meta_cullable_cull_unobscured_children (MetaCullable *cullable,
+-                                             MtkRegion    *unobscured_region);
+-void meta_cullable_cull_redraw_clip_children (MetaCullable *cullable,
+-                                              MtkRegion    *clip_region);
++void meta_cullable_cull_unobscured_children (MetaCullable        *cullable,
++                                             MtkRegion           *unobscured_region,
++                                             ClutterPaintContext *paint_context);
++void meta_cullable_cull_redraw_clip_children (MetaCullable        *cullable,
++                                              MtkRegion           *clip_region,
++                                              ClutterPaintContext *paint_context);
+ 
+ G_END_DECLS
+diff --git a/src/compositor/meta-surface-actor.c b/src/compositor/meta-surface-actor.c
+index 1e0cb63..a7f6649 100644
+--- a/src/compositor/meta-surface-actor.c
++++ b/src/compositor/meta-surface-actor.c
+@@ -374,8 +374,9 @@ subtract_opaque_region (MetaSurfaceActor *surface_actor,
+ }
+ 
+ static void
+-meta_surface_actor_cull_redraw_clip (MetaCullable *cullable,
+-                                     MtkRegion    *clip_region)
++meta_surface_actor_cull_redraw_clip (MetaCullable        *cullable,
++                                     MtkRegion           *clip_region,
++                                     ClutterPaintContext *paint_context)
+ {
+   MetaSurfaceActor *surface_actor = META_SURFACE_ACTOR (cullable);
+ 
+@@ -385,8 +386,9 @@ meta_surface_actor_cull_redraw_clip (MetaCullable *cullable,
+ }
+ 
+ static void
+-meta_surface_actor_cull_unobscured (MetaCullable *cullable,
+-                                    MtkRegion    *unobscured_region)
++meta_surface_actor_cull_unobscured (MetaCullable        *cullable,
++                                    MtkRegion           *unobscured_region,
++                                    ClutterPaintContext *paint_context)
+ {
+   MetaSurfaceActor *surface_actor = META_SURFACE_ACTOR (cullable);
+ 
+diff --git a/src/compositor/meta-window-actor-private.h b/src/compositor/meta-window-actor-private.h
+index a2e39ae..7308bb5 100644
+--- a/src/compositor/meta-window-actor-private.h
++++ b/src/compositor/meta-window-actor-private.h
+@@ -46,6 +46,9 @@ typedef enum
+ 
+ void meta_window_actor_queue_destroy   (MetaWindowActor *self);
+ 
++gboolean meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
++                                                   ClutterPaintContext *paint_context);
++
+ void meta_window_actor_show (MetaWindowActor *self,
+                              MetaCompEffect   effect);
+ void meta_window_actor_hide (MetaWindowActor *self,
+diff --git a/src/compositor/meta-window-actor-wayland.c b/src/compositor/meta-window-actor-wayland.c
+index 540975a..eb75cea 100644
+--- a/src/compositor/meta-window-actor-wayland.c
++++ b/src/compositor/meta-window-actor-wayland.c
+@@ -82,17 +82,21 @@ surface_container_new (MetaWindowActor *window_actor)
+ }
+ 
+ static void
+-surface_container_cull_unobscured (MetaCullable *cullable,
+-                                   MtkRegion    *unobscured_region)
++surface_container_cull_unobscured (MetaCullable        *cullable,
++                                   MtkRegion           *unobscured_region,
++                                   ClutterPaintContext *paint_context)
+ {
+-  meta_cullable_cull_unobscured_children (cullable, unobscured_region);
++  meta_cullable_cull_unobscured_children (cullable, unobscured_region,
++                                          paint_context);
+ }
+ 
+ static void
+-surface_container_cull_redraw_clip (MetaCullable *cullable,
+-                                    MtkRegion    *clip_region)
++surface_container_cull_redraw_clip (MetaCullable        *cullable,
++                                    MtkRegion           *clip_region,
++                                    ClutterPaintContext *paint_context)
+ {
+-  meta_cullable_cull_redraw_clip_children (cullable, clip_region);
++  meta_cullable_cull_redraw_clip_children (cullable, clip_region,
++                                           paint_context);
+ }
+ 
+ static void
+@@ -314,25 +318,38 @@ subtract_background_opaque_region (MetaWindowActorWayland *self,
+ }
+ 
+ static void
+-meta_window_actor_wayland_cull_unobscured (MetaCullable *cullable,
+-                                           MtkRegion    *unobscured_region)
++meta_window_actor_wayland_cull_unobscured (MetaCullable        *cullable,
++                                           MtkRegion           *unobscured_region,
++                                           ClutterPaintContext *paint_context)
+ {
+   MetaWindowActorWayland *self =
+     META_WINDOW_ACTOR_WAYLAND (cullable);
+ 
+-  meta_cullable_cull_unobscured_children (META_CULLABLE (self), unobscured_region);
++  meta_cullable_cull_unobscured_children (META_CULLABLE (self),
++                                          unobscured_region, paint_context);
+ 
+   subtract_background_opaque_region (self, unobscured_region);
+ }
+ 
+ static void
+-meta_window_actor_wayland_cull_redraw_clip (MetaCullable *cullable,
+-                                            MtkRegion    *clip_region)
++meta_window_actor_wayland_cull_redraw_clip (MetaCullable        *cullable,
++                                            MtkRegion           *clip_region,
++                                            ClutterPaintContext *paint_context)
+ {
+   MetaWindowActorWayland *self =
+     META_WINDOW_ACTOR_WAYLAND (cullable);
+ 
+-  meta_cullable_cull_redraw_clip_children (META_CULLABLE (self), clip_region);
++  if (meta_window_actor_is_hidden_from_capture (META_WINDOW_ACTOR (self),
++                                                paint_context))
++    {
++      meta_cullable_cull_redraw_clip_children (META_CULLABLE (self), NULL,
++                                               paint_context);
++      subtract_background_opaque_region (self, NULL);
++      return;
++    }
++
++  meta_cullable_cull_redraw_clip_children (META_CULLABLE (self), clip_region,
++                                           paint_context);
+ 
+   subtract_background_opaque_region (self, clip_region);
+ }
+diff --git a/src/compositor/meta-window-actor-x11.c b/src/compositor/meta-window-actor-x11.c
+index 4344371..de964d9 100644
+--- a/src/compositor/meta-window-actor-x11.c
++++ b/src/compositor/meta-window-actor-x11.c
+@@ -1381,19 +1381,31 @@ meta_window_actor_x11_constructed (GObject *object)
+ }
+ 
+ static void
+-meta_window_actor_x11_cull_unobscured (MetaCullable *cullable,
+-                                       MtkRegion    *unobscured_region)
++meta_window_actor_x11_cull_unobscured (MetaCullable        *cullable,
++                                       MtkRegion           *unobscured_region,
++                                       ClutterPaintContext *paint_context)
+ {
+-  meta_cullable_cull_unobscured_children (cullable, unobscured_region);
++  meta_cullable_cull_unobscured_children (cullable, unobscured_region,
++                                          paint_context);
+ }
+ 
+ static void
+-meta_window_actor_x11_cull_redraw_clip (MetaCullable *cullable,
+-                                        MtkRegion    *clip_region)
++meta_window_actor_x11_cull_redraw_clip (MetaCullable        *cullable,
++                                        MtkRegion           *clip_region,
++                                        ClutterPaintContext *paint_context)
+ {
+   MetaWindowActorX11 *self = META_WINDOW_ACTOR_X11 (cullable);
+ 
+-  meta_cullable_cull_redraw_clip_children (cullable, clip_region);
++  if (meta_window_actor_is_hidden_from_capture (META_WINDOW_ACTOR (self),
++                                                paint_context))
++    {
++      meta_cullable_cull_redraw_clip_children (cullable, NULL, paint_context);
++      set_clip_region_beneath (self, NULL);
++      return;
++    }
++
++  meta_cullable_cull_redraw_clip_children (cullable, clip_region,
++                                           paint_context);
+ 
+   set_clip_region_beneath (self, clip_region);
+ }
+diff --git a/src/compositor/meta-window-actor.c b/src/compositor/meta-window-actor.c
+index f09659b..3cecbb9 100644
+--- a/src/compositor/meta-window-actor.c
++++ b/src/compositor/meta-window-actor.c
+@@ -131,6 +131,10 @@ static void on_decloned (ClutterActor *actor,
+ 
+ static void screen_cast_window_iface_init (MetaScreenCastWindowInterface *iface);
+ 
++static cairo_surface_t * get_image (MetaWindowActor  *self,
++                                    MtkRectangle     *clip,
++                                    ClutterPaintFlag  paint_flags);
++
+ G_DEFINE_ABSTRACT_TYPE_WITH_CODE (MetaWindowActor, meta_window_actor, CLUTTER_TYPE_ACTOR,
+                                   G_ADD_PRIVATE (MetaWindowActor)
+                                   G_IMPLEMENT_INTERFACE (META_TYPE_SCREEN_CAST_WINDOW, screen_cast_window_iface_init));
+@@ -305,6 +309,19 @@ window_appears_focused_notify (MetaWindow *mw,
+   clutter_actor_queue_redraw (CLUTTER_ACTOR (data));
+ }
+ 
++gboolean
++meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
++                                          ClutterPaintContext *paint_context)
++{
++  if (!paint_context ||
++      !(clutter_paint_context_get_paint_flags (paint_context) &
++        CLUTTER_PAINT_FLAG_SCREEN_CAPTURE))
++    return FALSE;
++
++  return clutter_actor_get_capture_exclusion (CLUTTER_ACTOR (self)) ==
++         CLUTTER_CAPTURE_EXCLUSION_HIDDEN;
++}
++
+ gboolean
+ meta_window_actor_is_opaque (MetaWindowActor *self)
+ {
+@@ -680,6 +697,9 @@ meta_window_actor_set_property (GObject      *object,
+       priv->window = g_value_dup_object (value);
+       g_signal_connect_object (priv->window, "notify::appears-focused",
+                                G_CALLBACK (window_appears_focused_notify), self, 0);
++      g_object_bind_property (priv->window, "capture-exclusion",
++                              self, "capture-exclusion",
++                              G_BINDING_SYNC_CREATE);
+       break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+@@ -1412,7 +1432,8 @@ meta_window_actor_transform_cursor_position (MetaScreenCastWindow *screen_cast_w
+ static void
+ meta_window_actor_capture_into (MetaScreenCastWindow *screen_cast_window,
+                                 MtkRectangle         *bounds,
+-                                uint8_t              *data)
++                                uint8_t              *data,
++                                ClutterPaintFlag      paint_flags)
+ {
+   MetaWindowActor *window_actor = META_WINDOW_ACTOR (screen_cast_window);
+   cairo_surface_t *image;
+@@ -1425,7 +1446,10 @@ meta_window_actor_capture_into (MetaScreenCastWindow *screen_cast_window,
+   if (meta_window_actor_is_destroyed (window_actor))
+     return;
+ 
+-  image = meta_window_actor_get_image (window_actor, bounds);
++  image = get_image (window_actor, bounds, paint_flags);
++  if (!image)
++    return;
++
+   cr_data = cairo_image_surface_get_data (image);
+   cr_width = cairo_image_surface_get_width (image);
+   cr_height = cairo_image_surface_get_height (image);
+@@ -1468,7 +1492,8 @@ meta_window_actor_capture_into (MetaScreenCastWindow *screen_cast_window,
+ static gboolean
+ meta_window_actor_blit_to_framebuffer (MetaScreenCastWindow *screen_cast_window,
+                                        MtkRectangle         *bounds,
+-                                       CoglFramebuffer      *framebuffer)
++                                       CoglFramebuffer      *framebuffer,
++                                       ClutterPaintFlag      paint_flags)
+ {
+   MetaWindowActor *window_actor = META_WINDOW_ACTOR (screen_cast_window);
+   MetaWindowActorPrivate *priv =
+@@ -1541,7 +1566,7 @@ meta_window_actor_blit_to_framebuffer (MetaScreenCastWindow *screen_cast_window,
+ 
+   paint_context =
+     clutter_paint_context_new_for_framebuffer (framebuffer, NULL,
+-                                               CLUTTER_PAINT_FLAG_NONE,
++                                               paint_flags,
+                                                clutter_actor_get_color_state (actor));
+   clutter_actor_paint (actor, paint_context);
+   clutter_paint_context_destroy (paint_context);
+@@ -1627,9 +1652,10 @@ meta_window_actor_notify_damaged (MetaWindowActor *window_actor)
+ }
+ 
+ static CoglFramebuffer *
+-create_framebuffer_from_window_actor (MetaWindowActor  *self,
+-                                      MtkRectangle     *clip,
+-                                      GError          **error)
++create_framebuffer_from_window_actor (MetaWindowActor   *self,
++                                      MtkRectangle      *clip,
++                                      ClutterPaintFlag   paint_flags,
++                                      GError           **error)
+ {
+   MetaWindowActorPrivate *priv = meta_window_actor_get_instance_private (self);
+   ClutterActor *actor = CLUTTER_ACTOR (self);
+@@ -1675,7 +1701,7 @@ create_framebuffer_from_window_actor (MetaWindowActor  *self,
+ 
+   paint_context =
+     clutter_paint_context_new_for_framebuffer (framebuffer, NULL,
+-                                               CLUTTER_PAINT_FLAG_NONE,
++                                               paint_flags,
+                                                clutter_actor_get_color_state (actor));
+   clutter_actor_paint (actor, paint_context);
+   clutter_paint_context_destroy (paint_context);
+@@ -1705,6 +1731,14 @@ meta_window_actor_is_single_surface_actor (MetaWindowActor *self)
+ cairo_surface_t *
+ meta_window_actor_get_image (MetaWindowActor *self,
+                              MtkRectangle    *clip)
++{
++  return get_image (self, clip, CLUTTER_PAINT_FLAG_SCREEN_CAPTURE);
++}
++
++static cairo_surface_t *
++get_image (MetaWindowActor  *self,
++           MtkRectangle     *clip,
++           ClutterPaintFlag  paint_flags)
+ {
+   MetaWindowActorPrivate *priv = meta_window_actor_get_instance_private (self);
+   ClutterActor *actor = CLUTTER_ACTOR (self);
+@@ -1721,7 +1755,9 @@ meta_window_actor_get_image (MetaWindowActor *self,
+   clutter_actor_inhibit_culling (actor);
+ 
+   stex = meta_surface_actor_get_texture (priv->surface);
+-  if (!meta_shaped_texture_should_get_via_offscreen (stex) &&
++  /* Screen captures must respect the actor's paint mechanics. */
++  if (!(paint_flags & CLUTTER_PAINT_FLAG_SCREEN_CAPTURE) &&
++      !meta_shaped_texture_should_get_via_offscreen (stex) &&
+       meta_window_actor_is_single_surface_actor (self))
+     {
+       MtkRectangle *surface_clip = NULL;
+@@ -1775,6 +1811,7 @@ meta_window_actor_get_image (MetaWindowActor *self,
+ 
+   framebuffer = create_framebuffer_from_window_actor (self,
+                                                       &framebuffer_clip,
++                                                      paint_flags,
+                                                       NULL);
+   if (!framebuffer)
+     goto out;
+@@ -1855,6 +1892,7 @@ meta_window_actor_paint_to_content (MetaWindowActor  *self,
+ 
+   framebuffer = create_framebuffer_from_window_actor (self,
+                                                       &framebuffer_clip,
++                                                      CLUTTER_PAINT_FLAG_NONE,
+                                                       error);
+   if (!framebuffer)
+     goto out;
+diff --git a/src/compositor/meta-window-group.c b/src/compositor/meta-window-group.c
+index 0b29409..9b5405c 100644
+--- a/src/compositor/meta-window-group.c
++++ b/src/compositor/meta-window-group.c
+@@ -30,17 +30,21 @@ G_DEFINE_TYPE_WITH_CODE (MetaWindowGroup, meta_window_group, CLUTTER_TYPE_ACTOR,
+                          G_IMPLEMENT_INTERFACE (META_TYPE_CULLABLE, cullable_iface_init));
+ 
+ static void
+-meta_window_group_cull_unobscured (MetaCullable *cullable,
+-                                   MtkRegion    *unobscured_region)
++meta_window_group_cull_unobscured (MetaCullable        *cullable,
++                                   MtkRegion           *unobscured_region,
++                                   ClutterPaintContext *paint_context)
+ {
+-  meta_cullable_cull_unobscured_children (cullable, unobscured_region);
++  meta_cullable_cull_unobscured_children (cullable, unobscured_region,
++                                          paint_context);
+ }
+ 
+ static void
+-meta_window_group_cull_redraw_clip (MetaCullable *cullable,
+-                                    MtkRegion    *clip_region)
++meta_window_group_cull_redraw_clip (MetaCullable        *cullable,
++                                    MtkRegion           *clip_region,
++                                    ClutterPaintContext *paint_context)
+ {
+-  meta_cullable_cull_redraw_clip_children (cullable, clip_region);
++  meta_cullable_cull_redraw_clip_children (cullable, clip_region,
++                                           paint_context);
+ }
+ 
+ static void
+@@ -122,11 +126,13 @@ meta_window_group_paint (ClutterActor        *actor,
+   clip_region = mtk_region_apply_matrix_transform_expand (redraw_clip,
+                                                           &stage_to_actor);
+ 
+-  meta_cullable_cull_redraw_clip (META_CULLABLE (window_group), clip_region);
++  meta_cullable_cull_redraw_clip (META_CULLABLE (window_group), clip_region,
++                                  paint_context);
+ 
+   parent_actor_class->paint (actor, paint_context);
+ 
+-  meta_cullable_cull_redraw_clip (META_CULLABLE (window_group), NULL);
++  meta_cullable_cull_redraw_clip (META_CULLABLE (window_group), NULL,
++                                  paint_context);
+ 
+   return;
+ 
+diff --git a/src/core/window-private.h b/src/core/window-private.h
+index 0621cb0..bcdec3e 100644
+--- a/src/core/window-private.h
++++ b/src/core/window-private.h
+@@ -518,6 +518,8 @@ struct _MetaWindow
+   guint skip_pager : 1;
+   guint skip_from_window_list : 1;
+ 
++  ClutterCaptureExclusion capture_exclusion;
++
+   /* TRUE if client set these */
+   guint wm_state_above : 1;
+   guint wm_state_below : 1;
+diff --git a/src/core/window.c b/src/core/window.c
+index 312a2de..29d7ebb 100644
+--- a/src/core/window.c
++++ b/src/core/window.c
+@@ -236,6 +236,7 @@ enum
+   PROP_TAG,
+   PROP_A11Y_DBUS_NAME,
+   PROP_A11Y_OBJECT_PATH,
++  PROP_CAPTURE_EXCLUSION,
+ 
+   PROP_LAST,
+ };
+@@ -471,6 +472,9 @@ meta_window_get_property (GObject         *object,
+     case PROP_SKIP_TASKBAR:
+       g_value_set_boolean (value, window->skip_taskbar);
+       break;
++    case PROP_CAPTURE_EXCLUSION:
++      g_value_set_enum (value, window->capture_exclusion);
++      break;
+     case PROP_MUTTER_HINTS:
+       g_value_set_string (value, window->mutter_hints);
+       break;
+@@ -556,6 +560,9 @@ meta_window_set_property (GObject         *object,
+     case PROP_EFFECT:
+       window->pending_compositor_effect = g_value_get_int (value);
+       break;
++    case PROP_CAPTURE_EXCLUSION:
++      meta_window_set_capture_exclusion (window, g_value_get_enum (value));
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -628,6 +635,11 @@ meta_window_class_init (MetaWindowClass *klass)
+     g_param_spec_boolean ("skip-taskbar", NULL, NULL,
+                           FALSE,
+                           G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
++  obj_props[PROP_CAPTURE_EXCLUSION] =
++    g_param_spec_enum ("capture-exclusion", NULL, NULL,
++                       CLUTTER_TYPE_CAPTURE_EXCLUSION,
++                       CLUTTER_CAPTURE_EXCLUSION_NONE,
++                       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+   obj_props[PROP_MUTTER_HINTS] =
+     g_param_spec_string ("mutter-hints", NULL, NULL,
+                          NULL,
+@@ -1479,6 +1491,7 @@ meta_window_constructed (GObject *object)
+   window->skip_taskbar = FALSE;
+   window->skip_pager = FALSE;
+   window->skip_from_window_list = FALSE;
++  window->capture_exclusion = CLUTTER_CAPTURE_EXCLUSION_NONE;
+   window->wm_state_above = FALSE;
+   window->wm_state_below = FALSE;
+   window->wm_state_demands_attention = FALSE;
+@@ -7894,6 +7907,11 @@ meta_window_set_transient_for (MetaWindow *window,
+   if (window->transient_for)
+     meta_window_add_transient_child (window->transient_for, window);
+ 
++  if (parent &&
++      meta_window_get_capture_exclusion (parent) != CLUTTER_CAPTURE_EXCLUSION_NONE)
++    meta_window_set_capture_exclusion (window,
++                                       meta_window_get_capture_exclusion (parent));
++
+   /* update stacking constraints */
+   if (!window->override_redirect)
+     meta_stack_update_transient (window->display->stack);
+@@ -9058,6 +9076,70 @@ meta_window_is_mapped_inhibited (MetaWindow *window)
+   return priv->mapped_inhibit_count > 0;
+ }
+ 
++static void
++set_capture_exclusion_recursive (MetaWindow             *window,
++                                 ClutterCaptureExclusion exclusion)
++{
++  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
++  guint i;
++
++  if (window->capture_exclusion != exclusion)
++    {
++      window->capture_exclusion = exclusion;
++      g_object_notify_by_pspec (G_OBJECT (window),
++                                obj_props[PROP_CAPTURE_EXCLUSION]);
++    }
++
++  if (priv->transient_children)
++    {
++      for (i = 0; i < priv->transient_children->len; i++)
++        {
++          set_capture_exclusion_recursive (g_ptr_array_index (priv->transient_children, i),
++                                           exclusion);
++        }
++    }
++}
++
++/**
++ * meta_window_set_capture_exclusion:
++ * @window: a #MetaWindow
++ * @exclusion: the #ClutterCaptureExclusion
++ *
++ * Sets how @window appears in screen captures.
++ *
++ * %CLUTTER_CAPTURE_EXCLUSION_HIDDEN windows are omitted from screenshots,
++ * screencasts and window streams; the content below them shows through in
++ * stage captures. On-screen rendering is not affected. The state is applied
++ * recursively to all transients of @window.
++ */
++void
++meta_window_set_capture_exclusion (MetaWindow             *window,
++                                   ClutterCaptureExclusion exclusion)
++{
++  g_return_if_fail (META_IS_WINDOW (window));
++  g_return_if_fail (exclusion >= CLUTTER_CAPTURE_EXCLUSION_NONE &&
++                    exclusion <= CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++
++  set_capture_exclusion_recursive (window, exclusion);
++}
++
++/**
++ * meta_window_get_capture_exclusion:
++ * @window: a #MetaWindow
++ *
++ * Gets how @window appears in screen captures.
++ *
++ * Returns: the #ClutterCaptureExclusion of @window
++ */
++ClutterCaptureExclusion
++meta_window_get_capture_exclusion (MetaWindow *window)
++{
++  g_return_val_if_fail (META_IS_WINDOW (window),
++                        CLUTTER_CAPTURE_EXCLUSION_NONE);
++
++  return window->capture_exclusion;
++}
++
+ /**
+  * meta_window_add_external_constraint:
+  * @window: a #MetaWindow
+diff --git a/src/meta/window.h b/src/meta/window.h
+index 761896b..ff43d54 100644
+--- a/src/meta/window.h
++++ b/src/meta/window.h
+@@ -21,6 +21,7 @@
+ 
+ #include <glib-object.h>
+ 
++#include "clutter/clutter.h"
+ #include "meta/boxes.h"
+ #include "meta/types.h"
+ 
+@@ -470,6 +471,13 @@ void meta_window_uninhibit_mapped (MetaWindow *window);
+ META_EXPORT
+ gboolean meta_window_is_mapped_inhibited (MetaWindow *window);
+ 
++META_EXPORT
++void meta_window_set_capture_exclusion (MetaWindow             *window,
++                                        ClutterCaptureExclusion exclusion);
++
++META_EXPORT
++ClutterCaptureExclusion meta_window_get_capture_exclusion (MetaWindow *window);
++
+ META_EXPORT
+ void meta_window_add_external_constraint    (MetaWindow             *window,
+                                              MetaExternalConstraint *constraint);
+diff --git a/src/tests/meson.build b/src/tests/meson.build
+index 94446ac..23f3b6f 100644
+--- a/src/tests/meson.build
++++ b/src/tests/meson.build
+@@ -1050,6 +1050,18 @@ wayland_test_cases = [
+       test_client_executables.get('ycbcr'),
+     ],
+   },
++  {
++    'name': 'wayland-screen-capture-visibility',
++    'suite': 'wayland',
++    'sources': [
++      'wayland-screen-capture-visibility-tests.c',
++      wayland_test_client_utils,
++      wayland_test_utils,
++    ],
++    'depends': [
++      test_client,
++    ],
++  },
+ ]
+ 
+ test_cases += wayland_test_cases
+diff --git a/src/tests/meta-test-utils.c b/src/tests/meta-test-utils.c
+index 5c4a6d2..1968615 100644
+--- a/src/tests/meta-test-utils.c
++++ b/src/tests/meta-test-utils.c
+@@ -567,6 +567,52 @@ meta_wait_for_window_shown (MetaWindow *window)
+   g_main_loop_unref (data.loop);
+ }
+ 
++void
++meta_test_assert_framebuffer_pixel (CoglFramebuffer *framebuffer,
++                                    int              x,
++                                    int              y,
++                                    uint32_t         expected_rgba)
++{
++  uint8_t pixel[4];
++  uint32_t rgba;
++
++  cogl_framebuffer_read_pixels (framebuffer, x, y, 1, 1,
++                                COGL_PIXEL_FORMAT_RGBA_8888, pixel);
++  rgba = (pixel[0] << 24) | (pixel[1] << 16) | (pixel[2] << 8) | pixel[3];
++  g_assert_cmphex (rgba, ==, expected_rgba);
++}
++
++CoglOffscreen *
++meta_test_capture_stage_to_offscreen (CoglContext        *cogl_context,
++                                      ClutterStage       *stage,
++                                      const MtkRectangle *rect)
++{
++  CoglTexture *capture_texture;
++  CoglOffscreen *capture;
++  CoglFramebuffer *capture_fb;
++  g_autoptr (GError) error = NULL;
++
++  capture_texture = cogl_texture_2d_new_with_size (cogl_context,
++                                                   rect->width,
++                                                   rect->height);
++  g_assert_nonnull (capture_texture);
++  capture = cogl_offscreen_new_with_texture (capture_texture);
++  g_object_unref (capture_texture);
++  capture_fb = COGL_FRAMEBUFFER (capture);
++  g_assert_true (cogl_framebuffer_allocate (capture_fb, &error));
++  g_assert_no_error (error);
++
++  clutter_stage_paint_to_framebuffer (stage,
++                                      capture_fb,
++                                      rect,
++                                      1.0,
++                                      NULL,
++                                      CLUTTER_PAINT_FLAG_SCREEN_CAPTURE |
++                                      CLUTTER_PAINT_FLAG_CLEAR);
++
++  return capture;
++}
++
+ static gpointer
+ spawn_xwayland (gpointer user_data)
+ {
+diff --git a/src/tests/meta-test-utils.h b/src/tests/meta-test-utils.h
+index eddda6c..5db3270 100644
+--- a/src/tests/meta-test-utils.h
++++ b/src/tests/meta-test-utils.h
+@@ -23,10 +23,12 @@
+ #include <X11/Xlib.h>
+ #include <X11/extensions/sync.h>
+ 
++#include "clutter/clutter.h"
+ #include "backends/meta-backend-types.h"
+ #include "backends/meta-virtual-monitor.h"
+ #include "meta/meta-x11-types.h"
+ #include "meta/window.h"
++#include "mtk/mtk.h"
+ 
+ #define META_TEST_CLIENT_ERROR meta_test_client_error_quark ()
+ 
+@@ -168,5 +170,16 @@ void meta_wait_for_cursor_change (MetaContext   *context,
+ META_EXPORT
+ void meta_wait_for_effects (MetaWindow *window);
+ 
++META_EXPORT
++void meta_test_assert_framebuffer_pixel (CoglFramebuffer *framebuffer,
++                                         int              x,
++                                         int              y,
++                                         uint32_t         expected_rgba);
++
++META_EXPORT
++CoglOffscreen * meta_test_capture_stage_to_offscreen (CoglContext        *cogl_context,
++                                                      ClutterStage       *stage,
++                                                      const MtkRectangle *rect);
++
+ META_EXPORT
+ void meta_wait_wayland_window_reconfigure (MetaWindow *window);
+diff --git a/src/tests/screen-cast-client-driver.c b/src/tests/screen-cast-client-driver.c
+index 3323721..281210d 100644
+--- a/src/tests/screen-cast-client-driver.c
++++ b/src/tests/screen-cast-client-driver.c
+@@ -46,6 +46,7 @@ typedef struct _Stream
+   enum pw_stream_state state;
+ 
+   gboolean ignore_requests;
++  gboolean is_monitor;
+ 
+   int target_width;
+   int target_height;
+@@ -419,6 +420,8 @@ stream_connect (Stream *stream)
+   uint8_t params_buffer[1024];
+   struct spa_pod_builder pod_builder;
+   struct spa_rectangle rect;
++  struct spa_rectangle min_rect;
++  struct spa_rectangle max_rect;
+   struct spa_fraction min_framerate;
+   struct spa_fraction max_framerate;
+   const struct spa_pod *params[2];
+@@ -427,8 +430,8 @@ stream_connect (Stream *stream)
+   pipewire_props = pw_properties_new (PW_KEY_PRIORITY_DRIVER, "10000",
+                                       NULL);
+   //pw_properties_set (pipewire_props,
+-                     //PW_KEY_PRIORITY_DRIVER,
+-                     //"10000");
++  //PW_KEY_PRIORITY_DRIVER,
++  //"10000");
+ 
+   pipewire_stream = pw_stream_new (_pipewire_core,
+                                    "mutter-test-pipewire-stream",
+@@ -439,18 +442,41 @@ stream_connect (Stream *stream)
+   max_framerate = SPA_FRACTION (30, 1);
+ 
+   pod_builder = SPA_POD_BUILDER_INIT (params_buffer, sizeof (params_buffer));
+-  params[0] = spa_pod_builder_add_object (
+-    &pod_builder,
+-    SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+-    SPA_FORMAT_mediaType, SPA_POD_Id (SPA_MEDIA_TYPE_video),
+-    SPA_FORMAT_mediaSubtype, SPA_POD_Id (SPA_MEDIA_SUBTYPE_raw),
+-    SPA_FORMAT_VIDEO_format, SPA_POD_Id (SPA_VIDEO_FORMAT_BGRx),
+-    SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle (&rect),
+-    SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction (&SPA_FRACTION(0, 1)),
+-    SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction (&min_framerate,
+-                                                                  &min_framerate,
+-                                                                  &max_framerate),
+-    0);
++  if (stream->is_monitor)
++    {
++      min_rect = SPA_RECTANGLE (1, 1);
++      max_rect = SPA_RECTANGLE (INT32_MAX, INT32_MAX);
++
++      params[0] = spa_pod_builder_add_object (
++        &pod_builder,
++        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
++        SPA_FORMAT_mediaType, SPA_POD_Id (SPA_MEDIA_TYPE_video),
++        SPA_FORMAT_mediaSubtype, SPA_POD_Id (SPA_MEDIA_SUBTYPE_raw),
++        SPA_FORMAT_VIDEO_format, SPA_POD_Id (SPA_VIDEO_FORMAT_BGRx),
++        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle (&min_rect,
++                                                               &min_rect,
++                                                               &max_rect),
++        SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction (&SPA_FRACTION (0, 1)),
++        SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction (&min_framerate,
++                                                                      &min_framerate,
++                                                                      &max_framerate),
++        0);
++    }
++  else
++    {
++      params[0] = spa_pod_builder_add_object (
++        &pod_builder,
++        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
++        SPA_FORMAT_mediaType, SPA_POD_Id (SPA_MEDIA_TYPE_video),
++        SPA_FORMAT_mediaSubtype, SPA_POD_Id (SPA_MEDIA_SUBTYPE_raw),
++        SPA_FORMAT_VIDEO_format, SPA_POD_Id (SPA_VIDEO_FORMAT_BGRx),
++        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle (&rect),
++        SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction (&SPA_FRACTION (0, 1)),
++        SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction (&min_framerate,
++                                                                      &min_framerate,
++                                                                      &max_framerate),
++        0);
++    }
+ 
+   stream->pipewire_stream = pipewire_stream;
+ 
+@@ -463,7 +489,9 @@ stream_connect (Stream *stream)
+                            PW_DIRECTION_INPUT,
+                            stream->pipewire_node_id,
+                            (PW_STREAM_FLAG_AUTOCONNECT |
+-                            PW_STREAM_FLAG_DRIVER),
++                            (stream->is_monitor ?
++                             PW_STREAM_FLAG_MAP_BUFFERS :
++                             PW_STREAM_FLAG_DRIVER)),
+                            params, 1);
+   if (ret < 0)
+     g_error ("Failed to connect PipeWire stream: %s", g_strerror (-ret));
+@@ -491,7 +519,8 @@ stream_wait_for_streaming (Stream *stream)
+ {
+   while (stream->state != PW_STREAM_STATE_STREAMING)
+     g_main_context_iteration (NULL, TRUE);
+-  g_assert_true (pw_stream_is_driving (stream->pipewire_stream));
++  if (!stream->is_monitor)
++    g_assert_true (pw_stream_is_driving (stream->pipewire_stream));
+ }
+ 
+ static void
+@@ -656,6 +685,9 @@ session_record_virtual (Session *session,
+   g_variant_builder_add (&properties_builder, "{sv}",
+                          "cursor-mode",
+                          g_variant_new_uint32 (CURSOR_MODE_METADATA));
++  g_variant_builder_add (&properties_builder, "{sv}",
++                         "is-screen-capture",
++                         g_variant_new_boolean (TRUE));
+   properties_variant = g_variant_builder_end (&properties_builder);
+ 
+   if (!meta_dbus_screen_cast_session_call_record_virtual_sync (
+@@ -671,6 +703,39 @@ session_record_virtual (Session *session,
+   return stream;
+ }
+ 
++static Stream *
++session_record_monitor (Session *session)
++{
++  GVariantBuilder properties_builder;
++  GVariant *properties_variant;
++  GError *error = NULL;
++  g_autofree char *stream_path = NULL;
++  Stream *stream;
++
++  g_variant_builder_init (&properties_builder, G_VARIANT_TYPE ("a{sv}"));
++  g_variant_builder_add (&properties_builder, "{sv}",
++                         "cursor-mode",
++                         g_variant_new_uint32 (CURSOR_MODE_EMBEDDED));
++  g_variant_builder_add (&properties_builder, "{sv}",
++                         "is-screen-capture",
++                         g_variant_new_boolean (TRUE));
++  properties_variant = g_variant_builder_end (&properties_builder);
++
++  if (!meta_dbus_screen_cast_session_call_record_monitor_sync (
++        session->screen_cast_session_proxy,
++        "",
++        properties_variant,
++        &stream_path,
++        NULL,
++        &error))
++    g_error ("Failed to record monitor: %s", error->message);
++
++  stream = stream_new (stream_path, 256, 256);
++  stream->is_monitor = TRUE;
++  g_assert_nonnull (stream);
++  return stream;
++}
++
+ static Session *
+ session_new (MetaDBusRemoteDesktopSession *remote_desktop_session_proxy,
+              MetaDBusScreenCastSession    *screen_cast_session_proxy)
+@@ -829,6 +894,44 @@ main (int    argc,
+   remote_desktop = remote_desktop_new ();
+   screen_cast = screen_cast_new ();
+   session = screen_cast_create_session (remote_desktop, screen_cast);
++
++  if (argc >= 2 && g_strcmp0 (argv[1], "--monitor") == 0)
++    {
++      stream = session_record_monitor (session);
++
++      g_debug ("Starting screen cast stream");
++      session_start (session);
++
++      g_debug ("Waiting for stream to be established");
++      stream_wait_for_node (stream);
++      stream_wait_for_streaming (stream);
++
++      g_debug ("Triggering a few frames");
++      stream_release_active_buffer (stream);
++      stream_trigger_damage (stream);
++      stream_wait_for_frame (stream);
++      stream_release_active_buffer (stream);
++      stream_trigger_damage (stream);
++      stream_wait_for_frame (stream);
++      stream_release_active_buffer (stream);
++      stream_trigger_damage (stream);
++      stream_wait_for_frame (stream);
++
++      g_debug ("Stopping session");
++      session_stop (session);
++
++      stream_free (stream);
++      session_free (session);
++      screen_cast_free (screen_cast);
++      remote_desktop_free (remote_desktop);
++
++      release_pipewire ();
++
++      g_debug ("Done");
++
++      return EXIT_SUCCESS;
++    }
++
+   stream = session_record_virtual (session, 50, 40);
+ 
+   /* The first part of the test, explicitly tests triggering frames and getting
+diff --git a/src/tests/wayland-screen-capture-visibility-tests.c b/src/tests/wayland-screen-capture-visibility-tests.c
+new file mode 100644
+index 0000000..6b3aaa3
+--- /dev/null
++++ b/src/tests/wayland-screen-capture-visibility-tests.c
+@@ -0,0 +1,632 @@
++/*
++ * Author: Grigory Olshansky
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ * SPDX-FileCopyrightText: Copyright the Mutter authors
++ */
++
++#include "config.h"
++
++#include <string.h>
++#include <wayland-client.h>
++
++#include "clutter/clutter.h"
++#include "compositor/meta-window-actor-private.h"
++#include "meta/compositor.h"
++#include "meta/meta-backend.h"
++#include "meta-test/meta-context-test.h"
++#include "tests/meta-test-utils.h"
++#include "tests/meta-wayland-test-driver.h"
++#include "tests/meta-wayland-test-utils.h"
++#include "tests/wayland-test-clients/wayland-test-client-utils.h"
++#include "wayland/meta-window-wayland.h"
++
++static MetaContext *test_context;
++static MetaWaylandTestDriver *test_driver;
++static MetaVirtualMonitor *virtual_monitor;
++
++static void
++on_after_paint (ClutterStage     *stage,
++                ClutterStageView *view,
++                ClutterFrame     *frame,
++                gboolean         *was_painted)
++{
++  *was_painted = TRUE;
++}
++
++/* Waits for the next stage paint, so that changes made before calling this
++ * are laid out and painted. Unlike meta_wait_for_paint(), a presentation of
++ * a frame that was painted before the change does not end the wait.
++ */
++static void
++wait_for_stage_paint (ClutterStage *stage)
++{
++  gboolean was_painted = FALSE;
++  gulong after_paint_id;
++
++  clutter_actor_queue_redraw (CLUTTER_ACTOR (stage));
++  after_paint_id = g_signal_connect (stage, "after-paint",
++                                     G_CALLBACK (on_after_paint),
++                                     &was_painted);
++  while (!was_painted)
++    g_main_context_iteration (NULL, TRUE);
++  g_signal_handler_disconnect (stage, after_paint_id);
++}
++
++/**
++ * SECTION:wayland-screen-capture-visibility-tests
++ * @title: Screen capture visibility wayland tests
++ * @short_description: Test scenarios for the per-window capture exclusion
++ *
++ * Domain side of the screen capture visibility tests: maps windows from
++ * test wayland clients and drives the capture exclusion state through the
++ * #MetaWindow API.
++ *
++ * Author: Grigory Olshansky
++ */
++
++/**
++ * MapWindowThreadData:
++ * @title: title of the window to map
++ * @client_terminated: set when the client has disconnected
++ *
++ * Client thread state for the single window capture exclusion test
++ * scenarios.
++ */
++typedef struct
++{
++  const char *title;
++  gboolean client_terminated;
++} MapWindowThreadData;
++
++static void
++wait_for_flag (gboolean *flag)
++{
++  while (!g_atomic_int_get (flag))
++    g_main_context_iteration (NULL, TRUE);
++}
++
++static void
++finish_client_thread (GThread  **thread,
++                      gboolean  *client_terminated)
++{
++  g_debug ("Waiting for client to disconnect");
++  wait_for_flag (client_terminated);
++
++  g_debug ("Waiting for thread to terminate");
++  g_thread_join (g_steal_pointer (thread));
++}
++
++/**
++ * map_client_start:
++ *
++ * Creates a Wayland test display on the current thread and makes its main
++ * context the thread default.
++ *
++ * Returns: (transfer full): a new #WaylandDisplay
++ */
++static WaylandDisplay *
++map_client_start (GMainContext **out_thread_main_context)
++{
++  GMainContext *thread_main_context;
++
++  thread_main_context = g_main_context_new ();
++  g_main_context_push_thread_default (thread_main_context);
++  *out_thread_main_context = thread_main_context;
++
++  return wayland_display_new (WAYLAND_DISPLAY_CAPABILITY_TEST_DRIVER);
++}
++
++/**
++ * map_client_finish:
++ * @display: a #WaylandDisplay
++ * @thread_main_context: the thread default context of @display
++ *
++ * Destroys the test display and releases the thread default context.
++ */
++static void
++map_client_finish (WaylandDisplay *display,
++                   GMainContext   *thread_main_context)
++{
++  g_object_unref (display);
++  g_main_context_pop_thread_default (thread_main_context);
++  g_main_context_unref (thread_main_context);
++}
++
++/**
++ * map_window_thread:
++ * @user_data: (transfer none): a #MapWindowThreadData
++ *
++ * Client thread of the single window scenarios: maps a toplevel window and
++ * stays connected until the test side is done with it.
++ *
++ * Returns: %NULL
++ */
++static gpointer
++map_window_thread (gpointer user_data)
++{
++  MapWindowThreadData *data = user_data;
++  GMainContext *thread_main_context;
++  WaylandDisplay *display;
++  WaylandSurface *surface;
++
++  display = map_client_start (&thread_main_context);
++
++  surface = wayland_surface_new (display, data->title, 100, 100, 0xffabcdff);
++  wl_surface_commit (surface->wl_surface);
++
++  wait_for_sync_event (display, 0);
++
++  map_client_finish (display, thread_main_context);
++  g_atomic_int_set (&data->client_terminated, TRUE);
++
++  return NULL;
++}
++
++/**
++ * map_transient_windows_thread:
++ * @user_data: (transfer none): the client terminated flag
++ *
++ * Client thread of the transient scenario: maps a parent toplevel window
++ * and a transient child.
++ *
++ * Returns: %NULL
++ */
++static gpointer
++map_transient_windows_thread (gpointer user_data)
++{
++  gboolean *client_terminated = user_data;
++  GMainContext *thread_main_context;
++  WaylandDisplay *display;
++  WaylandSurface *parent_surface;
++  WaylandSurface *child_surface;
++
++  display = map_client_start (&thread_main_context);
++
++  parent_surface = wayland_surface_new (display, "test parent window",
++                                        100, 100, 0xffabcdff);
++  child_surface = wayland_surface_new (display, "test child window",
++                                       50, 50, 0xff1234ff);
++  xdg_toplevel_set_parent (child_surface->xdg_toplevel,
++                           parent_surface->xdg_toplevel);
++  wl_surface_commit (parent_surface->wl_surface);
++  wl_surface_commit (child_surface->wl_surface);
++
++  wait_for_sync_event (display, 0);
++
++  map_client_finish (display, thread_main_context);
++  g_atomic_int_set (client_terminated, TRUE);
++
++  return NULL;
++}
++
++/**
++ * map_late_transient_windows_thread:
++ * @user_data: (transfer none): the client terminated flag
++ *
++ * Client thread of the late transient scenario: maps a parent toplevel
++ * window, waits for the test side to exclude it, then maps a transient
++ * child.
++ *
++ * Returns: %NULL
++ */
++static gpointer
++map_late_transient_windows_thread (gpointer user_data)
++{
++  gboolean *client_terminated = user_data;
++  GMainContext *thread_main_context;
++  WaylandDisplay *display;
++  WaylandSurface *parent_surface;
++  WaylandSurface *child_surface;
++
++  display = map_client_start (&thread_main_context);
++
++  parent_surface = wayland_surface_new (display, "test late parent window",
++                                        100, 100, 0xffabcdff);
++  wl_surface_commit (parent_surface->wl_surface);
++
++  wait_for_sync_event (display, 0);
++
++  child_surface = wayland_surface_new (display, "test late child window",
++                                       50, 50, 0xff1234ff);
++  xdg_toplevel_set_parent (child_surface->xdg_toplevel,
++                           parent_surface->xdg_toplevel);
++  wl_surface_commit (child_surface->wl_surface);
++
++  wait_for_sync_event (display, 1);
++
++  map_client_finish (display, thread_main_context);
++  g_atomic_int_set (client_terminated, TRUE);
++
++  return NULL;
++}
++
++/**
++ * meta_test_wayland_client_screen_capture_visibility_hidden:
++ *
++ * A window with hidden capture exclusion is excluded from screen capture.
++ */
++static void
++meta_test_wayland_client_screen_capture_visibility_hidden (void)
++{
++  MapWindowThreadData data = {
++    .title = "test hidden window",
++  };
++  g_autoptr (GThread) thread = NULL;
++  MetaDisplay *display = meta_context_get_display (test_context);
++  MetaWindow *window;
++  MetaWindowActor *window_actor;
++  ClutterActor *stage;
++  ClutterActor *under_actor;
++  ClutterActor *window_group;
++  ClutterContext *clutter_context;
++  ClutterBackend *clutter_backend;
++  CoglContext *cogl_context;
++  g_autoptr (CoglOffscreen) capture = NULL;
++  ClutterCaptureExclusion exclusion;
++  MtkRectangle capture_rect = { 0, 0, 400, 400 };
++  MtkRectangle buffer_rect;
++  int sample_x, sample_y;
++
++  thread = g_thread_new ("visibility client thread",
++                         map_window_thread,
++                         &data);
++
++  window = meta_wait_for_client_window (test_context, "test hidden window");
++  g_assert_true (META_IS_WINDOW_WAYLAND (window));
++
++  meta_window_set_capture_exclusion (window, CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  g_assert_cmpint (meta_window_get_capture_exclusion (window), ==,
++                   CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++
++  exclusion = CLUTTER_CAPTURE_EXCLUSION_NONE;
++  g_object_get (window, "capture-exclusion", &exclusion, NULL);
++  g_assert_cmpint (exclusion, ==, CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++
++  meta_window_raise (window);
++  stage = meta_backend_get_stage (meta_context_get_backend (test_context));
++  wait_for_stage_paint (CLUTTER_STAGE (stage));
++
++  meta_wait_for_window_shown (window);
++  window_actor = meta_window_actor_from_window (window);
++  g_assert_nonnull (window_actor);
++
++  clutter_context = clutter_actor_get_context (stage);
++  clutter_backend = clutter_context_get_backend (clutter_context);
++  cogl_context = clutter_backend_get_cogl_context (clutter_backend);
++
++  meta_window_get_buffer_rect (window, &buffer_rect);
++  sample_x = buffer_rect.x + buffer_rect.width / 2;
++  sample_y = buffer_rect.y + buffer_rect.height / 2;
++
++  under_actor = clutter_actor_new ();
++  clutter_actor_set_background_color (under_actor,
++                                      &COGL_COLOR_INIT (255, 0, 0, 255));
++  clutter_actor_set_position (under_actor, 0, 0);
++  clutter_actor_set_size (under_actor,
++                          capture_rect.width, capture_rect.height);
++  window_group =
++    meta_compositor_get_window_group (meta_display_get_compositor (display));
++  clutter_actor_insert_child_below (window_group, under_actor,
++                                    CLUTTER_ACTOR (window_actor));
++  wait_for_stage_paint (CLUTTER_STAGE (stage));
++
++  /* The excluded window must not show up in screen captures: the red
++   * underlay shows through where the window is.
++   */
++  capture = meta_test_capture_stage_to_offscreen (cogl_context,
++                                                  CLUTTER_STAGE (stage),
++                                                  &capture_rect);
++  meta_test_assert_framebuffer_pixel (COGL_FRAMEBUFFER (capture),
++                                      sample_x, sample_y, 0xff0000ff);
++
++  /* Screen capture callers must opt in to hiding excluded actors. */
++  {
++    g_autofree uint8_t *pixels = NULL;
++    g_autoptr (GError) error = NULL;
++    uint32_t pixel;
++    int stride = capture_rect.width * 4;
++
++    pixels = g_malloc0 (stride * capture_rect.height);
++    g_assert_true (clutter_stage_paint_to_buffer (CLUTTER_STAGE (stage),
++                                                  &capture_rect, 1.0f,
++                                                  pixels, stride,
++                                                  COGL_PIXEL_FORMAT_CAIRO_ARGB32_COMPAT,
++                                                  NULL,
++                                                  CLUTTER_PAINT_FLAG_SCREEN_CAPTURE,
++                                                  &error));
++    g_assert_no_error (error);
++    memcpy (&pixel,
++            pixels + (sample_y - capture_rect.y) * stride +
++            (sample_x - capture_rect.x) * 4,
++            sizeof (pixel));
++    /* 0xffff0000 is opaque red in native-endian Cairo ARGB32. */
++    g_assert_cmpint (pixel, ==, 0xffff0000);
++  }
++
++  clutter_actor_destroy (under_actor);
++
++  meta_wayland_test_driver_emit_sync_event (test_driver, 0);
++
++  finish_client_thread (&thread, &data.client_terminated);
++}
++
++/**
++ * meta_test_wayland_client_screen_capture_visibility_shown:
++ *
++ * A window is excluded from screen capture and restored when the capture
++ * exclusion is cleared.
++ */
++static void
++meta_test_wayland_client_screen_capture_visibility_shown (void)
++{
++  MapWindowThreadData data = {
++    .title = "test shown window",
++  };
++  g_autoptr (GThread) thread = NULL;
++  MetaWindow *window;
++
++  thread = g_thread_new ("show visibility client thread",
++                         map_window_thread,
++                         &data);
++
++  window = meta_wait_for_client_window (test_context, "test shown window");
++  g_assert_true (META_IS_WINDOW_WAYLAND (window));
++
++  meta_window_set_capture_exclusion (window, CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  g_assert_cmpint (meta_window_get_capture_exclusion (window), ==,
++                   CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++
++  meta_window_set_capture_exclusion (window, CLUTTER_CAPTURE_EXCLUSION_NONE);
++  g_assert_cmpint (meta_window_get_capture_exclusion (window), ==,
++                   CLUTTER_CAPTURE_EXCLUSION_NONE);
++
++  meta_wayland_test_driver_emit_sync_event (test_driver, 0);
++
++  finish_client_thread (&thread, &data.client_terminated);
++}
++
++/**
++ * meta_test_wayland_client_screen_capture_visibility_transient:
++ *
++ * A transient window inherits the capture exclusion from its parent.
++ */
++static void
++meta_test_wayland_client_screen_capture_visibility_transient (void)
++{
++  gboolean client_terminated = FALSE;
++  g_autoptr (GThread) thread = NULL;
++  MetaWindow *parent_window;
++  MetaWindow *child_window;
++
++  thread = g_thread_new ("transient client thread",
++                         map_transient_windows_thread,
++                         &client_terminated);
++
++  parent_window = meta_wait_for_client_window (test_context,
++                                               "test parent window");
++  g_assert_true (META_IS_WINDOW_WAYLAND (parent_window));
++
++  child_window = meta_wait_for_client_window (test_context,
++                                              "test child window");
++  g_assert_true (META_IS_WINDOW_WAYLAND (child_window));
++
++  g_assert_true (meta_window_get_transient_for (child_window) == parent_window);
++
++  meta_window_set_capture_exclusion (parent_window,
++                                     CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  g_assert_cmpint (meta_window_get_capture_exclusion (parent_window), ==,
++                   CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  g_assert_cmpint (meta_window_get_capture_exclusion (child_window), ==,
++                   CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++
++  meta_wayland_test_driver_emit_sync_event (test_driver, 0);
++
++  finish_client_thread (&thread, &client_terminated);
++}
++
++/**
++ * meta_test_wayland_client_screen_capture_visibility_late_transient:
++ *
++ * A transient window mapped after its parent was excluded inherits the
++ * capture exclusion.
++ */
++static void
++meta_test_wayland_client_screen_capture_visibility_late_transient (void)
++{
++  gboolean client_terminated = FALSE;
++  g_autoptr (GThread) thread = NULL;
++  MetaWindow *parent_window;
++  MetaWindow *child_window;
++
++  thread = g_thread_new ("late transient client thread",
++                         map_late_transient_windows_thread,
++                         &client_terminated);
++
++  parent_window = meta_wait_for_client_window (test_context,
++                                               "test late parent window");
++  g_assert_true (META_IS_WINDOW_WAYLAND (parent_window));
++
++  meta_window_set_capture_exclusion (parent_window,
++                                     CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  g_assert_cmpint (meta_window_get_capture_exclusion (parent_window), ==,
++                   CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++
++  meta_wayland_test_driver_emit_sync_event (test_driver, 0);
++
++  child_window = meta_wait_for_client_window (test_context,
++                                              "test late child window");
++  g_assert_true (META_IS_WINDOW_WAYLAND (child_window));
++
++  g_assert_true (meta_window_get_transient_for (child_window) == parent_window);
++  g_assert_cmpint (meta_window_get_capture_exclusion (child_window), ==,
++                   CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++
++  meta_wayland_test_driver_emit_sync_event (test_driver, 1);
++
++  finish_client_thread (&thread, &client_terminated);
++}
++
++static void
++meta_test_screen_capture_visibility_cached_effect (gconstpointer user_data)
++{
++  gboolean effect_on_parent = GPOINTER_TO_INT (user_data);
++  MetaBackend *backend = meta_context_get_backend (test_context);
++  ClutterActor *stage = meta_backend_get_stage (backend);
++  ClutterContext *clutter_context = clutter_actor_get_context (stage);
++  ClutterBackend *clutter_backend = clutter_context_get_backend (clutter_context);
++  CoglContext *cogl_context = clutter_backend_get_cogl_context (clutter_backend);
++  MtkRectangle capture_rect = { 0, 0, 400, 400 };
++  ClutterActor *background;
++  ClutterActor *actor;
++  ClutterEffect *effect;
++  g_autoptr (CoglOffscreen) capture = NULL;
++  const ClutterPaintFlag snapshot_flags[] = {
++    CLUTTER_PAINT_FLAG_SCREEN_CAPTURE,
++    CLUTTER_PAINT_FLAG_NONE,
++  };
++
++  background = clutter_actor_new ();
++  clutter_actor_set_background_color (background,
++                                      &COGL_COLOR_INIT (255, 0, 0, 255));
++  clutter_actor_set_size (background, 400, 400);
++  clutter_actor_add_child (stage, background);
++
++  actor = clutter_actor_new ();
++  clutter_actor_set_background_color (actor,
++                                      &COGL_COLOR_INIT (0, 255, 0, 255));
++  clutter_actor_set_position (actor, 50, 50);
++  clutter_actor_set_size (actor, 100, 100);
++  effect = clutter_desaturate_effect_new (0.0);
++  clutter_actor_add_effect (effect_on_parent ? background : actor, effect);
++  clutter_actor_set_capture_exclusion (actor, CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  clutter_actor_add_child (background, actor);
++
++  wait_for_stage_paint (CLUTTER_STAGE (stage));
++  g_assert_nonnull (clutter_offscreen_effect_get_texture (CLUTTER_OFFSCREEN_EFFECT (effect)));
++
++  capture = meta_test_capture_stage_to_offscreen (cogl_context,
++                                                  CLUTTER_STAGE (stage),
++                                                  &capture_rect);
++  meta_test_assert_framebuffer_pixel (COGL_FRAMEBUFFER (capture),
++                                      100, 100, 0xff0000ff);
++
++  for (size_t i = 0; i < G_N_ELEMENTS (snapshot_flags); i++)
++    {
++      g_autofree uint8_t *pixels = NULL;
++      g_autoptr (ClutterContent) content = NULL;
++      g_autoptr (CoglOffscreen) content_framebuffer = NULL;
++      g_autoptr (GError) error = NULL;
++      CoglTexture *texture;
++      uint32_t pixel;
++      gboolean is_screen_capture =
++        snapshot_flags[i] & CLUTTER_PAINT_FLAG_SCREEN_CAPTURE;
++      int stride = capture_rect.width * 4;
++
++      pixels = g_malloc0 (stride * capture_rect.height);
++      g_assert_true (clutter_stage_paint_to_buffer (CLUTTER_STAGE (stage),
++                                                    &capture_rect, 1.0f,
++                                                    pixels, stride,
++                                                    COGL_PIXEL_FORMAT_CAIRO_ARGB32_COMPAT,
++                                                    NULL, snapshot_flags[i],
++                                                    &error));
++      g_assert_no_error (error);
++      memcpy (&pixel, pixels + 100 * stride + 100 * 4, sizeof (pixel));
++      g_assert_cmphex (pixel, ==,
++                       is_screen_capture ? 0xffff0000 : 0xff00ff00);
++
++      content = clutter_stage_paint_to_content (CLUTTER_STAGE (stage),
++                                                &capture_rect, 1.0f,
++                                                NULL, snapshot_flags[i],
++                                                &error);
++      g_assert_no_error (error);
++      g_assert_nonnull (content);
++      texture =
++        clutter_texture_content_get_texture (CLUTTER_TEXTURE_CONTENT (content));
++      content_framebuffer = cogl_offscreen_new_with_texture (texture);
++      g_assert_true (cogl_framebuffer_allocate (COGL_FRAMEBUFFER (content_framebuffer),
++                                                &error));
++      g_assert_no_error (error);
++      meta_test_assert_framebuffer_pixel (COGL_FRAMEBUFFER (content_framebuffer),
++                                          100, 100,
++                                          is_screen_capture ? 0xff0000ff : 0x00ff00ff);
++    }
++
++  clutter_stage_paint_to_framebuffer (CLUTTER_STAGE (stage),
++                                      COGL_FRAMEBUFFER (capture),
++                                      &capture_rect, 1.0f, NULL,
++                                      CLUTTER_PAINT_FLAG_CLEAR);
++  meta_test_assert_framebuffer_pixel (COGL_FRAMEBUFFER (capture),
++                                      100, 100, 0x00ff00ff);
++
++  clutter_actor_set_capture_exclusion (actor, CLUTTER_CAPTURE_EXCLUSION_NONE);
++  g_clear_object (&capture);
++  capture = meta_test_capture_stage_to_offscreen (cogl_context,
++                                                  CLUTTER_STAGE (stage),
++                                                  &capture_rect);
++  meta_test_assert_framebuffer_pixel (COGL_FRAMEBUFFER (capture),
++                                      100, 100, 0x00ff00ff);
++
++  clutter_actor_destroy (actor);
++  clutter_actor_destroy (background);
++}
++
++static void
++on_before_tests (void)
++{
++  MetaWaylandCompositor *compositor =
++    meta_context_get_wayland_compositor (test_context);
++
++  test_driver = meta_wayland_test_driver_new (compositor);
++  virtual_monitor = meta_create_test_monitor (test_context,
++                                              400, 400, 60.0);
++}
++
++static void
++on_after_tests (void)
++{
++  g_clear_object (&test_driver);
++  g_clear_object (&virtual_monitor);
++}
++
++static void
++init_tests (void)
++{
++  g_test_add_func ("/wayland/client/screen-capture-visibility/hidden",
++                   meta_test_wayland_client_screen_capture_visibility_hidden);
++  g_test_add_func ("/wayland/client/screen-capture-visibility/shown",
++                   meta_test_wayland_client_screen_capture_visibility_shown);
++  g_test_add_func ("/wayland/client/screen-capture-visibility/transient",
++                   meta_test_wayland_client_screen_capture_visibility_transient);
++  g_test_add_func ("/wayland/client/screen-capture-visibility/late-transient",
++                   meta_test_wayland_client_screen_capture_visibility_late_transient);
++  g_test_add_data_func ("/wayland/client/screen-capture-visibility/cached-effect",
++                        GINT_TO_POINTER (FALSE),
++                        meta_test_screen_capture_visibility_cached_effect);
++  g_test_add_data_func ("/wayland/client/screen-capture-visibility/cached-parent-effect",
++                        GINT_TO_POINTER (TRUE),
++                        meta_test_screen_capture_visibility_cached_effect);
++}
++
++int
++main (int    argc,
++      char **argv)
++{
++  g_autoptr (MetaContext) context = NULL;
++
++  context = meta_create_test_context (META_CONTEXT_TEST_TYPE_HEADLESS,
++                                      META_CONTEXT_TEST_FLAG_TEST_CLIENT);
++  g_assert_true (meta_context_configure (context, &argc, &argv, NULL));
++
++  test_context = context;
++
++  init_tests ();
++
++  g_signal_connect (context, "before-tests",
++                    G_CALLBACK (on_before_tests), NULL);
++  g_signal_connect (context, "after-tests",
++                    G_CALLBACK (on_after_tests), NULL);
++
++  return meta_context_test_run_tests (META_CONTEXT_TEST (context),
++                                      META_TEST_RUN_FLAG_CAN_SKIP);
++}
