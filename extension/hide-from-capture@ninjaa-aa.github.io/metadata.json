@@ -1,0 +1,10 @@
+{
+  "uuid": "hide-from-capture@ninjaa-aa.github.io",
+  "name": "Hide from Capture",
+  "description": "Keeps the windows of apps you list out of screen shares and window lists. Needs Mutter with the capture exclusion patches from gnome-hide-from-capture.",
+  "shell-version": ["50"],
+  "session-modes": ["user", "unlock-dialog"],
+  "settings-schema": "org.gnome.shell.extensions.hide-from-capture",
+  "url": "https://github.com/Ninjaa-aa/gnome-hide-from-capture",
+  "version-name": "0.1.0"
+}
