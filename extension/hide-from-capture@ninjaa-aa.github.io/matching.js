@@ -32,3 +32,14 @@ export function createMatcher(entries) {
     return ({appId, wmClass}) =>
         [appId, wmClass].some(id => id && wanted.has(normalizeId(id)));
 }
+
+/**
+ * Whether one of `windows` belongs to process `pid`.
+ *
+ * @param {Iterable<{get_pid: () => number}>} windows - the windows to look at
+ * @param {number} pid - a process id
+ * @returns {boolean} whether the process owns one of them
+ */
+export function ownsWindow(windows, pid) {
+    return pid > 0 && [...windows].some(window => window.get_pid() === pid);
+}

@@ -9,10 +9,12 @@ FROM ubuntu:26.04 AS build
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
-    && apt-get update \
-    && apt-get build-dep -y --no-install-recommends mutter \
-    && apt-get install -y --no-install-recommends \
+COPY apt-retry.sh /usr/local/bin/apt-retry
+# A stalled mirror connection times out and is retried instead of hanging.
+RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\n' > /etc/apt/apt.conf.d/80-retries \
+    && sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-retry build-dep -y --no-install-recommends mutter \
+    && apt-retry install -y --no-install-recommends \
         ca-certificates dbus devscripts gjs git libgl1-mesa-dri quilt \
         shellcheck uncrustify xauth xvfb xwayland \
     && rm -rf /var/lib/apt/lists/*
@@ -25,10 +27,7 @@ WORKDIR /home/ubuntu
 FROM build AS session
 
 USER root
-# A stalled mirror connection times out and is retried instead of hanging.
-RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\n' > /etc/apt/apt.conf.d/80-retries \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN apt-retry install -y --no-install-recommends \
         gir1.2-gst-plugins-base-1.0 gir1.2-gstreamer-1.0 gir1.2-gtk-4.0 \
         gnome-shell gstreamer1.0-pipewire gstreamer1.0-plugins-base \
         gstreamer1.0-plugins-good pipewire wireplumber python3-gi \

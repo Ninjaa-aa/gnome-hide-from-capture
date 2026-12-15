@@ -29,6 +29,23 @@ readonly EXTENSION_DIR="${HFC_ROOT}/extension/${EXTENSION_UUID}"
 # Names of the stock packages that were installed when save-stock.sh ran.
 readonly STOCK_LIST="${STOCK_DIR}/packages.txt"
 
+# Packs the extension into <out_dir> as GNOME Shell installs it. Every module
+# besides extension.js and prefs.js, which are always packed, is named as an
+# extra source, so a new module can't be left out of the zip.
+pack_extension() {
+    local out_dir="$1"
+    local module
+    local sources=()
+
+    for module in "${EXTENSION_DIR}"/*.js; do
+        module="${module##*/}"
+        [[ "${module}" == extension.js || "${module}" == prefs.js ]] ||
+            sources+=("--extra-source=${module}")
+    done
+    mkdir -p -- "${out_dir}"
+    gnome-extensions pack --force "${sources[@]}" --out-dir="${out_dir}" -- "${EXTENSION_DIR}"
+}
+
 log() {
     printf '%s: %s\n' "${0##*/}" "$*"
 }

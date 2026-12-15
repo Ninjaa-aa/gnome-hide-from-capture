@@ -6,7 +6,8 @@ import Shell from 'gi://Shell';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {createMatcher} from './matching.js';
+import {createMatcher, ownsWindow} from './matching.js';
+import {Service} from './service.js';
 
 /**
  * Keeps the windows of the apps listed in the hidden-apps setting out of
@@ -42,11 +43,18 @@ export default class HideFromCaptureExtension extends Extension {
 
         for (const window of global.display.list_all_windows())
             this._trackWindow(window);
+
+        this._service = new Service(
+            pid => ownsWindow(this._hiddenWindows, pid),
+            id => this._matches({appId: id, wmClass: id}));
     }
 
     disable() {
         if (!this._settings)
             return;
+
+        this._service.destroy();
+        this._service = null;
 
         for (const window of this._trackedWindows) {
             window.disconnectObject(this);

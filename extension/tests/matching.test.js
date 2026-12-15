@@ -4,7 +4,7 @@
 
 import System from 'system';
 
-import {createMatcher, normalizeId} from '../hide-from-capture@ninjaa-aa.github.io/matching.js';
+import {createMatcher, normalizeId, ownsWindow} from '../hide-from-capture@ninjaa-aa.github.io/matching.js';
 
 let failures = 0;
 
@@ -38,6 +38,14 @@ check('empty list matches nothing',
     createMatcher([])({appId: 'presenter-assist', wmClass: 'presenter-assist'}), false);
 check('blank entries match nothing',
     createMatcher(['', ' '])({appId: '', wmClass: ' '}), false);
+
+const win = pid => ({get_pid: () => pid});
+
+check('owner of a hidden window', ownsWindow([win(10), win(42)], 42), true);
+check('process without a hidden window', ownsWindow([win(10)], 42), false);
+check('no hidden windows', ownsWindow([], 42), false);
+check('unknown pid is never an owner', ownsWindow([win(0)], 0), false);
+check('works on a set', ownsWindow(new Set([win(7)]), 7), true);
 
 if (failures > 0) {
     printerr(`${failures} check(s) failed`);
