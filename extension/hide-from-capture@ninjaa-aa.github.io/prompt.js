@@ -13,6 +13,7 @@ const MODIFIERS = Clutter.ModifierType.CONTROL_MASK | Clutter.ModifierType.MOD1_
 const RELEASE_POLL_MS = 20;
 const RELEASE_POLLS = 50;
 const TOP_MARGIN = 80;
+const WIDTH = 520;
 
 // Nothing in this box is ever under the pointer: the pointer passes over it
 // to the windows below, so clicks reach them and the pointer keeps its shape.
@@ -39,7 +40,7 @@ export class PrivatePrompt {
         this._box = new UnpickableBox({
             orientation: Clutter.Orientation.VERTICAL,
             style: 'background-color: rgba(20, 22, 28, 0.94); border-radius: 12px; ' +
-                'padding: 14px; spacing: 8px; width: 520px;',
+                `padding: 14px; spacing: 8px; width: ${WIDTH}px;`,
         });
         this._box.set_capture_exclusion(Clutter.CaptureExclusion.HIDDEN);
         this._box.add_child(new St.Label({
@@ -70,7 +71,7 @@ export class PrivatePrompt {
         Main.layoutManager.uiGroup.add_child(this._box);
         const monitor = Main.layoutManager.primaryMonitor;
         this._box.set_position(
-            monitor.x + Math.round((monitor.width - 520) / 2),
+            monitor.x + Math.round((monitor.width - WIDTH) / 2),
             monitor.y + TOP_MARGIN);
         this._focusWhenReleased(RELEASE_POLLS);
     }
