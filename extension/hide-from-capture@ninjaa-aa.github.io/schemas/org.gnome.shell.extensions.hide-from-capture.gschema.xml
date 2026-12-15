@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<schemalist>
+  <schema id="org.gnome.shell.extensions.hide-from-capture"
+          path="/org/gnome/shell/extensions/hide-from-capture/">
+    <key name="hidden-apps" type="as">
+      <default>[]</default>
+      <summary>Apps to hide from screen shares</summary>
+      <description>
+        App ids (with or without ".desktop") or WM classes. Windows of these
+        apps are left out of screen shares and window lists. Matching
+        ignores case.
+      </description>
+    </key>
+  </schema>
+</schemalist>

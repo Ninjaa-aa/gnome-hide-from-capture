@@ -1,0 +1,423 @@
+From a28a2475446cf1dd3a1c01c8e90aad44a81cac9d Mon Sep 17 00:00:00 2001
+From: Ninjaa-aa <hammadzahid254@gmail.com>
+Date: Tue, 15 Dec 2026 13:13:57 +0500
+Subject: [PATCH 3/3] compositor: Let capture excluded windows not cover what
+ is behind them
+
+meta_compositor_real_before_paint() runs meta_cullable_cull_unobscured()
+once per frame, without a paint context, and every paint of the frame
+reuses the result, screen captures included. A capture excluded window
+took part like any other window, with these effects in screen casts:
+
+- The background clips its paint to its unobscured region, so the
+  desktop behind an opaque excluded window was not painted and casts
+  showed a black area where the window was.
+- Damage behind the window queued no redraw, so casts could keep showing
+  stale content there.
+- A window fully behind it counted as obscured, which can stop its frame
+  callbacks.
+
+Let the children of an excluded window actor cull against a copy of the
+region, so the window still learns what covers it, and leave the region
+itself unchanged. Paints of the outputs still skip what the window
+covers through the redraw clip.
+
+As the first pass has no paint context, this applies whether or not a
+capture is running: windows behind an excluded window keep getting frame
+callbacks and redraws even when nothing is being shared. For a small
+overlay this is little extra work; an excluded window covering others
+keeps them running as if it were not there.
+
+The reference image of the cursor screen cast test with the pointer over
+an excluded window recorded the black area; it now shows the white
+background, with no pointer.
+---
+ src/compositor/meta-surface-actor.h           |   2 +
+ src/compositor/meta-window-actor-private.h    |   5 +
+ src/compositor/meta-window-actor-wayland.c    |   8 +
+ src/compositor/meta-window-actor-x11.c        |   8 +
+ src/compositor/meta-window-actor.c            |  28 ++-
+ ...rsor_screen-cast-excluded-window_1.ref.png | Bin 8148 -> 8593 bytes
+ .../wayland-screen-capture-visibility-tests.c | 189 ++++++++++++++++++
+ 7 files changed, 238 insertions(+), 2 deletions(-)
+
+diff --git a/src/compositor/meta-surface-actor.h b/src/compositor/meta-surface-actor.h
+index ff31101..cf717bf 100644
+--- a/src/compositor/meta-surface-actor.h
++++ b/src/compositor/meta-surface-actor.h
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #include "backends/meta-backend-types.h"
++#include "core/util-private.h"
+ #include "meta/meta-shaped-texture.h"
+ #include "meta/window.h"
+ 
+@@ -29,6 +30,7 @@ MetaShapedTexture *meta_surface_actor_get_texture (MetaSurfaceActor *self);
+ void meta_surface_actor_update_area (MetaSurfaceActor   *self,
+                                      const MtkRectangle *area);
+ 
++META_EXPORT_TEST
+ gboolean meta_surface_actor_is_obscured (MetaSurfaceActor *self);
+ 
+ gboolean meta_surface_actor_is_effectively_obscured (MetaSurfaceActor *self);
+diff --git a/src/compositor/meta-window-actor-private.h b/src/compositor/meta-window-actor-private.h
+index ef9bc16..b475e25 100644
+--- a/src/compositor/meta-window-actor-private.h
++++ b/src/compositor/meta-window-actor-private.h
+@@ -48,6 +48,10 @@ void meta_window_actor_queue_destroy   (MetaWindowActor *self);
+ 
+ gboolean meta_window_actor_is_capture_excluded (MetaWindowActor *self);
+ 
++void meta_window_actor_cull_unobscured_excluded (MetaWindowActor     *self,
++                                                 MtkRegion           *unobscured_region,
++                                                 ClutterPaintContext *paint_context);
++
+ gboolean meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
+                                                    ClutterPaintContext *paint_context);
+ 
+@@ -87,6 +91,7 @@ void     meta_window_actor_queue_frame_drawn   (MetaWindowActor *self,
+ void meta_window_actor_effect_completed (MetaWindowActor  *actor,
+                                          MetaPluginEffect  event);
+ 
++META_EXPORT_TEST
+ MetaSurfaceActor *meta_window_actor_get_surface (MetaWindowActor *self);
+ 
+ MetaSurfaceActor *meta_window_actor_get_scanout_candidate (MetaWindowActor *self);
+diff --git a/src/compositor/meta-window-actor-wayland.c b/src/compositor/meta-window-actor-wayland.c
+index eb75cea..b1e1474 100644
+--- a/src/compositor/meta-window-actor-wayland.c
++++ b/src/compositor/meta-window-actor-wayland.c
+@@ -325,6 +325,14 @@ meta_window_actor_wayland_cull_unobscured (MetaCullable        *cullable,
+   MetaWindowActorWayland *self =
+     META_WINDOW_ACTOR_WAYLAND (cullable);
+ 
++  if (meta_window_actor_is_capture_excluded (META_WINDOW_ACTOR (self)))
++    {
++      meta_window_actor_cull_unobscured_excluded (META_WINDOW_ACTOR (self),
++                                                  unobscured_region,
++                                                  paint_context);
++      return;
++    }
++
+   meta_cullable_cull_unobscured_children (META_CULLABLE (self),
+                                           unobscured_region, paint_context);
+ 
+diff --git a/src/compositor/meta-window-actor-x11.c b/src/compositor/meta-window-actor-x11.c
+index de964d9..fd36100 100644
+--- a/src/compositor/meta-window-actor-x11.c
++++ b/src/compositor/meta-window-actor-x11.c
+@@ -1385,6 +1385,14 @@ meta_window_actor_x11_cull_unobscured (MetaCullable        *cullable,
+                                        MtkRegion           *unobscured_region,
+                                        ClutterPaintContext *paint_context)
+ {
++  if (meta_window_actor_is_capture_excluded (META_WINDOW_ACTOR (cullable)))
++    {
++      meta_window_actor_cull_unobscured_excluded (META_WINDOW_ACTOR (cullable),
++                                                  unobscured_region,
++                                                  paint_context);
++      return;
++    }
++
+   meta_cullable_cull_unobscured_children (cullable, unobscured_region,
+                                           paint_context);
+ }
+diff --git a/src/compositor/meta-window-actor.c b/src/compositor/meta-window-actor.c
+index 2e3c9e6..865c165 100644
+--- a/src/compositor/meta-window-actor.c
++++ b/src/compositor/meta-window-actor.c
+@@ -25,6 +25,7 @@
+ 
+ #include "backends/meta-screen-cast-window.h"
+ #include "compositor/compositor-private.h"
++#include "compositor/meta-cullable.h"
+ #include "compositor/meta-shaped-texture-private.h"
+ #include "compositor/meta-surface-actor.h"
+ #include "compositor/meta-window-actor-private.h"
+@@ -316,6 +317,30 @@ meta_window_actor_is_capture_excluded (MetaWindowActor *self)
+          CLUTTER_CAPTURE_EXCLUSION_HIDDEN;
+ }
+ 
++/**
++ * meta_window_actor_cull_unobscured_excluded:
++ * @self: a capture excluded #MetaWindowActor
++ * @unobscured_region: (nullable): the region passed to cull_unobscured()
++ * @paint_context: (nullable): the paint context passed to cull_unobscured()
++ *
++ * Culls the children of a capture excluded window actor. They still learn
++ * what covers them, but @unobscured_region is left as it is: screen captures
++ * paint what is behind the window, so it must not count as covering it.
++ */
++void
++meta_window_actor_cull_unobscured_excluded (MetaWindowActor     *self,
++                                            MtkRegion           *unobscured_region,
++                                            ClutterPaintContext *paint_context)
++{
++  g_autoptr (MtkRegion) own_region = NULL;
++
++  if (unobscured_region)
++    own_region = mtk_region_copy (unobscured_region);
++
++  meta_cullable_cull_unobscured_children (META_CULLABLE (self), own_region,
++                                          paint_context);
++}
++
+ gboolean
+ meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
+                                           ClutterPaintContext *paint_context)
+@@ -325,8 +350,7 @@ meta_window_actor_is_hidden_from_capture (MetaWindowActor     *self,
+         CLUTTER_PAINT_FLAG_SCREEN_CAPTURE))
+     return FALSE;
+ 
+-  return clutter_actor_get_capture_exclusion (CLUTTER_ACTOR (self)) ==
+-         CLUTTER_CAPTURE_EXCLUSION_HIDDEN;
++  return meta_window_actor_is_capture_excluded (self);
+ }
+ 
+ gboolean
+diff --git a/src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_1.ref.png b/src/tests/ref-tests/backends_native_cursor_screen-cast-excluded-window_1.ref.png
+index 65c52193399e12fb30e284412153f68da9872393..be29a12de570aa627913fad9549735833f827e56 100644
+GIT binary patch
+literal 8593
+zcmeAS@N?(olHy`uVBq!ia0y~yU~gbxV6os}0*a(>3=;uTY)RhkE)4%caKYZ?lNlHk
+z7(87ZLn`LHxp9#9fP%n*4VV6w+f7q&a{9(nnSS;RJ5Ub;!}7n|nZb;T$&9=phQpx-
+zHW00l=m3_OV6cD@#P^W60HPRFcrw7W5Ss~@=46%v(G4x5+DC(KG}(ai!f2KmEiORm
+zV6>=YU>L0?7#K#Y$kFBjus9fP9*i~*K-I!%^I)`j07?g=&4bbA0Vo}eHV;Od2f$=7
+z+B_I-9)OC2(dNNu^8l0%sMb9Al6Sn16=WjY&*=W7_(T>E`+yT<cz1&UWLQ^+1u~q=
+z4H?EAl^zWiP%;@!4&X_U(OfcGI*b;Y45Qg#G#iX&gQ1lTti;_<F)%P%fz|?mC-_I3
+eb|f|Jx*2@MxO0E~4O<6l4|%%!xvX<aXaWE>KFWju
+
+literal 8148
+zcmeIuzYYOG5XbR3<Xny|v>Ndi3Jq4yMRF0jo_Gr7hUz+r4uwufr&HWBC`GRjZ{W}E
+zODHbionn)jWG25)GKvD_*L@LD;Xsc?%0{Hr^4zTRxTd}Ab7#Xq%h%Taa#)Krl2CWz
+z`R<uIPBu5I&*|ma6+8qGKmY**5I_I{1Q0*~0R#}pwSc)Tiv^po`JUWsxsFOW1Q0*~
+j0R#|0009ILKmY**{wolx?M9qx<=nP+!+xZX-Ra^71!f;=
+
+diff --git a/src/tests/wayland-screen-capture-visibility-tests.c b/src/tests/wayland-screen-capture-visibility-tests.c
+index c1766a4..f24a080 100644
+--- a/src/tests/wayland-screen-capture-visibility-tests.c
++++ b/src/tests/wayland-screen-capture-visibility-tests.c
+@@ -12,6 +12,7 @@
+ 
+ #include "clutter/clutter.h"
+ #include "compositor/compositor-private.h"
++#include "compositor/meta-surface-actor.h"
+ #include "compositor/meta-window-actor-private.h"
+ #include "meta/compositor.h"
+ #include "meta/meta-backend.h"
+@@ -201,6 +202,41 @@ map_transient_windows_thread (gpointer user_data)
+   return NULL;
+ }
+ 
++/**
++ * map_stacked_windows_thread:
++ * @user_data: (transfer none): the client terminated flag
++ *
++ * Client thread of the stacked window scenarios: maps a small blue window
++ * and a larger one to stack over it.
++ *
++ * Returns: %NULL
++ */
++static gpointer
++map_stacked_windows_thread (gpointer user_data)
++{
++  gboolean *client_terminated = user_data;
++  GMainContext *thread_main_context;
++  WaylandDisplay *display;
++  WaylandSurface *lower_surface;
++  WaylandSurface *upper_surface;
++
++  display = map_client_start (&thread_main_context);
++
++  lower_surface = wayland_surface_new (display, "test lower window",
++                                       50, 50, 0xff0000ff);
++  upper_surface = wayland_surface_new (display, "test upper window",
++                                       150, 150, 0xffabcdff);
++  wl_surface_commit (lower_surface->wl_surface);
++  wl_surface_commit (upper_surface->wl_surface);
++
++  wait_for_sync_event (display, 0);
++
++  map_client_finish (display, thread_main_context);
++  g_atomic_int_set (client_terminated, TRUE);
++
++  return NULL;
++}
++
+ /**
+  * map_late_transient_windows_thread:
+  * @user_data: (transfer none): the client terminated flag
+@@ -352,6 +388,153 @@ meta_test_wayland_client_screen_capture_visibility_hidden (void)
+   finish_client_thread (&thread, &data.client_terminated);
+ }
+ 
++/**
++ * map_stacked_windows:
++ * @thread: (out): the client thread
++ * @client_terminated: the client terminated flag
++ * @lower_window: (out): the small window
++ * @upper_window: (out): the window stacked over all of it
++ *
++ * Maps two windows of map_stacked_windows_thread() and stacks the larger
++ * one over all of the smaller one and some background.
++ */
++static void
++map_stacked_windows (GThread    **thread,
++                     gboolean    *client_terminated,
++                     MetaWindow **lower_window,
++                     MetaWindow **upper_window)
++{
++  MetaDisplay *display = meta_context_get_display (test_context);
++  g_autoptr (GSList) windows = NULL;
++  g_autoptr (GSList) sorted = NULL;
++  MtkRectangle lower_rect;
++  MtkRectangle upper_rect;
++
++  *thread = g_thread_new ("stacked client thread",
++                          map_stacked_windows_thread,
++                          client_terminated);
++
++  *lower_window = meta_wait_for_client_window (test_context,
++                                               "test lower window");
++  *upper_window = meta_wait_for_client_window (test_context,
++                                               "test upper window");
++
++  /* Showing a window raises it, so stack them only once both are shown. */
++  meta_wait_for_window_shown (*lower_window);
++  meta_wait_for_window_shown (*upper_window);
++  meta_window_move_frame (*lower_window, FALSE, 150, 150);
++  meta_window_move_frame (*upper_window, FALSE, 100, 100);
++  meta_window_raise (*upper_window);
++
++  /* Culling skips windows while their map animation runs. */
++  meta_wait_for_effects (*lower_window);
++  meta_wait_for_effects (*upper_window);
++
++  windows = g_slist_append (NULL, *upper_window);
++  windows = g_slist_append (windows, *lower_window);
++  sorted = meta_display_sort_windows_by_stacking (display, windows);
++  g_assert_true (sorted->data == *lower_window);
++
++  meta_window_get_buffer_rect (*lower_window, &lower_rect);
++  meta_window_get_buffer_rect (*upper_window, &upper_rect);
++  g_assert_true (mtk_rectangle_contains_rect (&upper_rect, &lower_rect));
++  g_assert_false (mtk_rectangle_equal (&upper_rect, &lower_rect));
++}
++
++static gboolean
++window_is_obscured (MetaWindow *window)
++{
++  MetaWindowActor *window_actor = meta_window_actor_from_window (window);
++  MetaSurfaceActor *surface_actor = meta_window_actor_get_surface (window_actor);
++
++  return meta_surface_actor_is_obscured (surface_actor);
++}
++
++/**
++ * meta_test_wayland_client_screen_capture_visibility_behind:
++ *
++ * What is behind an opaque excluded window, both a window it covers and the
++ * background, shows in screen captures, and the covered window is not
++ * treated as covered, so its updates reach screen casts.
++ */
++static void
++meta_test_wayland_client_screen_capture_visibility_behind (void)
++{
++  gboolean client_terminated = FALSE;
++  g_autoptr (GThread) thread = NULL;
++  MetaWindow *lower_window;
++  MetaWindow *upper_window;
++  ClutterActor *stage;
++  ClutterContext *clutter_context;
++  ClutterBackend *clutter_backend;
++  CoglContext *cogl_context;
++  g_autoptr (CoglOffscreen) capture = NULL;
++  MtkRectangle capture_rect = { 0, 0, 400, 400 };
++  MtkRectangle lower_rect;
++  MtkRectangle upper_rect;
++
++  map_stacked_windows (&thread, &client_terminated,
++                       &lower_window, &upper_window);
++
++  stage = meta_backend_get_stage (meta_context_get_backend (test_context));
++  wait_for_stage_paint (CLUTTER_STAGE (stage));
++  g_assert_true (window_is_obscured (lower_window));
++
++  meta_window_set_capture_exclusion (upper_window,
++                                     CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  wait_for_stage_paint (CLUTTER_STAGE (stage));
++  g_assert_false (window_is_obscured (lower_window));
++
++  clutter_context = clutter_actor_get_context (stage);
++  clutter_backend = clutter_context_get_backend (clutter_context);
++  cogl_context = clutter_backend_get_cogl_context (clutter_backend);
++
++  meta_window_get_buffer_rect (lower_window, &lower_rect);
++  meta_window_get_buffer_rect (upper_window, &upper_rect);
++  capture = meta_test_capture_stage_to_offscreen (cogl_context,
++                                                  CLUTTER_STAGE (stage),
++                                                  &capture_rect);
++  meta_test_assert_framebuffer_pixel (COGL_FRAMEBUFFER (capture),
++                                      lower_rect.x + lower_rect.width / 2,
++                                      lower_rect.y + lower_rect.height / 2,
++                                      0x0000ffff);
++  meta_test_assert_framebuffer_pixel (COGL_FRAMEBUFFER (capture),
++                                      upper_rect.x + 1, upper_rect.y + 1,
++                                      0x00ff00ff);
++
++  meta_wayland_test_driver_emit_sync_event (test_driver, 0);
++
++  finish_client_thread (&thread, &client_terminated);
++}
++
++/**
++ * meta_test_wayland_client_screen_capture_visibility_covered:
++ *
++ * An excluded window under an opaque window still counts as covered.
++ */
++static void
++meta_test_wayland_client_screen_capture_visibility_covered (void)
++{
++  gboolean client_terminated = FALSE;
++  g_autoptr (GThread) thread = NULL;
++  MetaWindow *lower_window;
++  MetaWindow *upper_window;
++  ClutterActor *stage;
++
++  map_stacked_windows (&thread, &client_terminated,
++                       &lower_window, &upper_window);
++
++  meta_window_set_capture_exclusion (lower_window,
++                                     CLUTTER_CAPTURE_EXCLUSION_HIDDEN);
++  stage = meta_backend_get_stage (meta_context_get_backend (test_context));
++  wait_for_stage_paint (CLUTTER_STAGE (stage));
++  g_assert_true (window_is_obscured (lower_window));
++
++  meta_wayland_test_driver_emit_sync_event (test_driver, 0);
++
++  finish_client_thread (&thread, &client_terminated);
++}
++
+ /**
+  * meta_test_wayland_client_screen_capture_visibility_shown:
+  *
+@@ -679,6 +862,10 @@ init_tests (void)
+ {
+   g_test_add_func ("/wayland/client/screen-capture-visibility/hidden",
+                    meta_test_wayland_client_screen_capture_visibility_hidden);
++  g_test_add_func ("/wayland/client/screen-capture-visibility/behind",
++                   meta_test_wayland_client_screen_capture_visibility_behind);
++  g_test_add_func ("/wayland/client/screen-capture-visibility/covered",
++                   meta_test_wayland_client_screen_capture_visibility_covered);
+   g_test_add_func ("/wayland/client/screen-capture-visibility/shown",
+                    meta_test_wayland_client_screen_capture_visibility_shown);
+   g_test_add_func ("/wayland/client/screen-capture-visibility/pointer",
+@@ -704,6 +891,8 @@ main (int    argc,
+   context = meta_create_test_context (META_CONTEXT_TEST_TYPE_HEADLESS,
+                                       META_CONTEXT_TEST_FLAG_TEST_CLIENT);
+   g_assert_true (meta_context_configure (context, &argc, &argv, NULL));
++  meta_context_test_set_background_color (META_CONTEXT_TEST (context),
++                                          COGL_COLOR_INIT (0, 255, 0, 255));
+ 
+   test_context = context;
+ 
