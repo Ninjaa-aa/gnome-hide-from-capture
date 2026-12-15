@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Scripts and extension unit tests
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates gjs git libglib2.0-bin shellcheck
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -x scripts/*.sh tests/session/*.sh
+      - name: Extension unit tests
+        run: gjs -m extension/tests/matching.test.js
+      - name: Extension schema
+        run: glib-compile-schemas --strict --dry-run extension/hide-from-capture@ninjaa-aa.github.io/schemas
+
+  build:
+    name: Build patched packages and run Mutter's tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build --target build -t hfc-build:26.04 ci/
+      - name: Build packages (runs Mutter's test suite)
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:/src" --workdir /src hfc-build:26.04 scripts/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs
+          path: work/debs/*.deb
+          retention-days: 7
+
+  session:
+    name: End-to-end checks in GNOME Shell
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: debs
+          path: work/debs
+      - name: Session image
+        run: docker build --target session -t hfc-session:26.04 ci/
+      - name: Patched Mutter
+        run: tests/session/run.sh patched
+      - name: Stock Mutter
+        run: tests/session/run.sh stock
