@@ -41,11 +41,11 @@ You need Ubuntu 26.04 with GNOME, and Docker, or Mutter's build dependencies ins
 
    ```sh
    docker build --target build -t hfc-build:26.04 ci/
-   docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp \
-       -v "$PWD":/src -w /src hfc-build:26.04 scripts/build.sh
+   docker run --rm --user root -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+       -v "$PWD":/src -w /src hfc-build:26.04 ci/as-host-user.sh scripts/build.sh
    ```
 
-   Without Docker, run `scripts/build.sh` directly. The packages end up in `work/debs/`.
+   `ci/as-host-user.sh` runs the build as your own user, so the files it writes stay yours. Without Docker, run `scripts/build.sh` directly. The packages end up in `work/debs/`.
 
 3. Install and hold them, then log out and back in:
 
@@ -131,7 +131,7 @@ See [SECURITY.md](SECURITY.md) for what this changes about who can see your scre
 - Mutter's own test suite runs in every package build, with the backported tests and new tests for the pointer and for what is behind a hidden window.
 - `gjs -m extension/tests/matching.test.js` tests the extension's matching rules.
 - `tests/session/run.sh patched` runs a headless GNOME Shell in a container with the built packages and the extension, records the screen through Mutter's ScreenCast API and checks that a listed window and the pointer over it are absent, that the desktop behind it shows with no box, and that disabling the extension brings both back. `tests/session/run.sh stock` checks that the extension does nothing on stock Mutter. It needs `docker build --target session -t hfc-session:26.04 ci/`.
-- `shellcheck -x scripts/*.sh tests/session/*.sh` checks the scripts.
+- `shellcheck -x scripts/*.sh tests/session/*.sh ci/*.sh` checks the scripts.
 
 CI runs all of these on every push; see [.github/workflows/ci.yml](.github/workflows/ci.yml).
 

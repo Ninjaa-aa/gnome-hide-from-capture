@@ -48,7 +48,7 @@ Keep patch `0001` as close to the upstream merge request as possible, so it can 
 
   ```sh
   gjs -m extension/tests/matching.test.js
-  shellcheck -x scripts/*.sh tests/session/*.sh
+  shellcheck -x scripts/*.sh tests/session/*.sh ci/*.sh
   tests/session/run.sh patched
   ```
 

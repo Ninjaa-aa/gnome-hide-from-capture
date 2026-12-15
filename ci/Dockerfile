@@ -17,8 +17,8 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.s
         shellcheck uncrustify xauth xvfb xwayland \
     && rm -rf /var/lib/apt/lists/*
 
-# The base image's "ubuntu" user has UID 1000, matching most host users, so
-# files written to bind-mounted folders keep the host user's ownership.
+# Builds run as the host user through ci/as-host-user.sh; interactive use
+# defaults to the base image's "ubuntu" user.
 USER ubuntu
 WORKDIR /home/ubuntu
 

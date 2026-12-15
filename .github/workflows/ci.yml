@@ -20,7 +20,7 @@ jobs:
           apt-get install -y --no-install-recommends ca-certificates gjs git libglib2.0-bin shellcheck
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck -x scripts/*.sh tests/session/*.sh
+        run: shellcheck -x scripts/*.sh tests/session/*.sh ci/*.sh
       - name: Extension unit tests
         run: gjs -m extension/tests/matching.test.js
       - name: Extension schema
@@ -36,8 +36,9 @@ jobs:
         run: docker build --target build -t hfc-build:26.04 ci/
       - name: Build packages (runs Mutter's test suite)
         run: |
-          docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp \
-            --volume "$PWD:/src" --workdir /src hfc-build:26.04 scripts/build.sh
+          docker run --rm --user root --env HOST_UID="$(id -u)" --env HOST_GID="$(id -g)" \
+            --volume "$PWD:/src" --workdir /src hfc-build:26.04 \
+            ci/as-host-user.sh scripts/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: debs
