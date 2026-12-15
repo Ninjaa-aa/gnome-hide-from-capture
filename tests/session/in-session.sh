@@ -7,7 +7,10 @@
 # Usage: in-session.sh patched|stock
 set -euo pipefail
 
-readonly UUID="hide-from-capture@ninjaa-aa.github.io"
+# shellcheck source=scripts/lib.sh
+source /src/scripts/lib.sh
+
+readonly UUID="${EXTENSION_UUID}"
 readonly PROBE_APP="org.example.HfcProbe"
 readonly X11_PROBE_CLASS="hfc-x11-probe"
 readonly EXT_DIR="${HOME}/.local/share/gnome-shell/extensions/${UUID}"
@@ -91,10 +94,14 @@ main() {
 
     XDG_RUNTIME_DIR="$(mktemp -d)"
     export XDG_RUNTIME_DIR
-    mkdir -p -- "${EXT_DIR}"
-    cp -r -- "/src/extension/${UUID}/." "${EXT_DIR}/"
+    # Install the extension the way install-extension.sh does, so a module
+    # missing from the packed zip fails these checks.
+    pack_extension "${XDG_RUNTIME_DIR}/pack"
+    gnome-extensions install --force -- "${XDG_RUNTIME_DIR}/pack/${UUID}.shell-extension.zip"
     glib-compile-schemas --strict -- "${EXT_DIR}/schemas"
 
+    # check.py reads the extension's UUID from the environment.
+    export EXTENSION_UUID
     exec dbus-run-session -- "$0" "${mode}" --in-dbus
 }
 

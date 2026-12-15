@@ -13,9 +13,7 @@ main() {
     local out_dir="${WORK_DIR}/extension"
 
     require_not_root
-    mkdir -p -- "${out_dir}"
-    gnome-extensions pack --force --extra-source=matching.js \
-        --out-dir="${out_dir}" -- "${EXTENSION_DIR}"
+    pack_extension "${out_dir}"
     gnome-extensions install --force -- "${out_dir}/${EXTENSION_UUID}.shell-extension.zip"
     log "installed; log out and back in, then run: gnome-extensions enable ${EXTENSION_UUID}"
 }

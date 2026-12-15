@@ -29,7 +29,7 @@ gi.require_version("Gst", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
 
-UUID = "hide-from-capture@ninjaa-aa.github.io"
+UUID = os.environ["EXTENSION_UUID"]
 PROBE_CLASS = "org.example.HfcProbe"
 X11_PROBE_CLASS = "hfc-x11-probe"
 CURSOR_MODE_EMBEDDED = 1
